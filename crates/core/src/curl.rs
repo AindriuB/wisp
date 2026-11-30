@@ -33,7 +33,9 @@ pub fn to_curl(req: &PreparedRequest, secrets: &[&str], reveal: bool) -> String 
     let mut args: Vec<String> = Vec::new();
 
     let has_body = !matches!(req.body, PreparedBody::None);
-    if !(req.method == Method::Get && !has_body) {
+    if req.method == Method::Head {
+        args.push("--head".to_string());
+    } else if !(req.method == Method::Get && !has_body) {
         args.push(format!("-X {}", method_name(&req.method)));
     }
     let url = if reveal {
@@ -91,7 +93,7 @@ pub fn to_curl(req: &PreparedRequest, secrets: &[&str], reveal: bool) -> String 
     match &req.body {
         PreparedBody::None => {}
         PreparedBody::Bytes(bytes) => match std::str::from_utf8(bytes) {
-            Ok(text) => args.push(format!("--data-binary {}", quote(&mask(text)))),
+            Ok(text) => args.push(format!("--data-raw {}", quote(&mask(text)))),
             Err(_) => preamble.push_str(&format!(
                 "# body: {} bytes of binary data omitted\n",
                 bytes.len()
@@ -103,14 +105,20 @@ pub fn to_curl(req: &PreparedRequest, secrets: &[&str], reveal: bool) -> String 
         )),
         PreparedBody::Multipart(parts) => {
             for part in parts {
-                let value = match &part.value {
-                    PreparedPartValue::Text(t) => mask(t),
-                    PreparedPartValue::File(p) => format!("@{}", mask(&p.to_string_lossy())),
-                };
-                args.push(format!(
-                    "-F {}",
-                    quote(&format!("{}={}", mask(&part.name), value))
-                ));
+                match &part.value {
+                    PreparedPartValue::Text(t) => args.push(format!(
+                        "--form-string {}",
+                        quote(&format!("{}={}", mask(&part.name), mask(t)))
+                    )),
+                    PreparedPartValue::File(p) => args.push(format!(
+                        "-F {}",
+                        quote(&format!(
+                            "{}=@{}",
+                            mask(&part.name),
+                            mask(&p.to_string_lossy())
+                        ))
+                    )),
+                }
             }
         }
     }
@@ -356,7 +364,7 @@ mod tests {
         r.body = PreparedBody::Bytes(b"{\"a\":1}".to_vec());
         r.timeout = Some(Duration::from_secs(30));
         let w = split(&to_curl(&r, &[], false));
-        assert!(w.windows(2).any(|p| p == ["--data-binary", "{\"a\":1}"]));
+        assert!(w.windows(2).any(|p| p == ["--data-raw", "{\"a\":1}"]));
         assert!(w.windows(2).any(|p| p == ["--max-time", "30"]));
     }
 
@@ -382,6 +390,34 @@ mod tests {
     }
 
     #[test]
+    fn at_prefixed_text_renders_literally() {
+        let mut r = base();
+        r.method = Method::Post;
+        r.body = PreparedBody::Bytes(b"@/etc/passwd".to_vec());
+        let w = split(&to_curl(&r, &[], false));
+        assert!(w.windows(2).any(|p| p == ["--data-raw", "@/etc/passwd"]));
+        r.body = PreparedBody::Multipart(vec![crate::PreparedPart {
+            name: "t".into(),
+            value: PreparedPartValue::Text("@/etc/passwd".into()),
+        }]);
+        let w = split(&to_curl(&r, &[], false));
+        assert!(
+            w.windows(2)
+                .any(|p| p == ["--form-string", "t=@/etc/passwd"])
+        );
+    }
+
+    #[test]
+    fn head_renders_head_flag_without_method() {
+        let mut r = base();
+        r.method = Method::Head;
+        let out = to_curl(&r, &[], false);
+        let w = split(&out);
+        assert!(w.contains(&"--head".to_string()));
+        assert!(!w.contains(&"-X".to_string()));
+    }
+
+    #[test]
     fn multipart_parts() {
         let mut r = base();
         r.method = Method::Post;
@@ -396,7 +432,7 @@ mod tests {
             },
         ]);
         let w = split(&to_curl(&r, &[], false));
-        assert!(w.windows(2).any(|p| p == ["-F", "t=hi"]));
+        assert!(w.windows(2).any(|p| p == ["--form-string", "t=hi"]));
         assert!(w.windows(2).any(|p| p == ["-F", "f=@/x/y"]));
     }
 
@@ -510,7 +546,7 @@ mod tests {
             w.windows(2)
                 .any(|p| p == ["-H", &format!("X-Val: {nasty}")])
         );
-        assert!(w.windows(2).any(|p| p == ["--data-binary", nasty]));
+        assert!(w.windows(2).any(|p| p == ["--data-raw", nasty]));
         assert!(
             w.windows(2)
                 .any(|p| p == ["-H", "Authorization: Bearer real"])
