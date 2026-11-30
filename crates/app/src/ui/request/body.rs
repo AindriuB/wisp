@@ -164,6 +164,15 @@ impl PartRow {
     }
 }
 
+/// The highlighter language of the text editor for a body type.
+fn language_name(kind: BodyKind) -> &'static str {
+    match kind {
+        BodyKind::Json => "json",
+        BodyKind::Xml => "xml",
+        _ => "text",
+    }
+}
+
 #[derive(Clone, Copy)]
 enum PathTarget {
     Part(usize),
@@ -198,7 +207,11 @@ impl BodyEditor {
             let items: Vec<&'static str> = KINDS.iter().map(|k| k.label()).collect();
             SelectState::new(items, Some(IndexPath::new(0)), window, cx)
         });
-        let editor = cx.new(|cx| EditorState::new(window, cx));
+        let editor = cx.new(|cx| {
+            let mut e = EditorState::new(window, cx);
+            e.set_highlighter_factory(crate::pretty::editor::factory(), cx);
+            e
+        });
         let gql_query = cx.new(|cx| EditorState::new(window, cx));
         let gql_vars = cx.new(|cx| EditorState::new(window, cx));
         let form = cx.new(|cx| {
@@ -256,6 +269,12 @@ impl BodyEditor {
         cx.notify();
     }
 
+    /// Colours the text editor by the body's type; Text stays plain.
+    fn apply_language(&self, cx: &mut Context<Self>) {
+        let name = language_name(self.kind);
+        self.editor.update(cx, |e, cx| e.set_highlighter(name, cx));
+    }
+
     fn refresh_json(&mut self) {
         self.json_error = if self.kind == BodyKind::Json {
             json_error_offset(&self.stash.text.content)
@@ -280,6 +299,7 @@ impl BodyEditor {
         let current = self.tab.read(cx).draft.body.clone();
         convert(&current, kind, &mut self.stash);
         self.kind = kind;
+        self.apply_language(cx);
         self.refresh_json();
         self.commit(cx);
     }
@@ -399,6 +419,7 @@ impl BodyEditor {
         let body = self.tab.read(cx).draft.body.clone();
         self.stash.absorb(&body);
         self.kind = BodyKind::of(&body);
+        self.apply_language(cx);
         self.refresh_json();
 
         let content = self.stash.text.content.clone();
@@ -529,7 +550,11 @@ impl BodyEditor {
         }
     }
 
-    fn format_json(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Formats a JSON body as the Format button does; any other body is left alone.
+    pub fn format(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.kind != BodyKind::Json {
+            return;
+        }
         if let Ok(pretty) = pretty_json(self.stash.text.content.as_bytes()) {
             self.editor
                 .update(cx, |e, cx| e.set_value(pretty.clone(), window, cx));
@@ -596,7 +621,7 @@ impl BodyEditor {
                     .gap_2()
                     .child(Button::new("body-format").label("Format").small().on_click(
                         move |_, window, cx| {
-                            view.update(cx, |this, cx| this.format_json(window, cx));
+                            view.update(cx, |this, cx| this.format(window, cx));
                         },
                     ))
                     .child(div().text_color(cx.theme().warning).child(status)),
@@ -754,6 +779,14 @@ mod tests {
             value: "v".into(),
             enabled: true,
         }
+    }
+
+    #[test]
+    fn editor_language_follows_the_body_type() {
+        assert_eq!(language_name(BodyKind::Json), "json");
+        assert_eq!(language_name(BodyKind::Xml), "xml");
+        assert_eq!(language_name(BodyKind::Text), "text");
+        assert!(crate::pretty::syntax::for_name(language_name(BodyKind::Text)).is_none());
     }
 
     #[test]
@@ -961,5 +994,22 @@ mod tests {
         assert!(v.contains('\n'), "{v}");
         let body = fx.tab.read_with(cx, |t, _| t.draft.body.clone());
         assert!(matches!(body, Body::GraphQl(g) if g.variables == v));
+    }
+
+    #[gpui::test]
+    fn format_formats_json_only(cx: &mut gpui::TestAppContext) {
+        let fx = fixture(cx);
+        for (label, formats) in [("Text", false), ("Form", false), ("JSON", true)] {
+            fx.win
+                .update(cx, |be, window, cx| {
+                    let sel = be.kind_select.clone();
+                    be.on_kind(&sel, &SelectEvent::Confirm(Some(label)), window, cx);
+                    be.stash.text.content = "{\"a\":1}".into();
+                    be.format(window, cx);
+                    assert_eq!(be.stash.text.content.contains('\n'), formats, "{label}");
+                })
+                .unwrap();
+            cx.run_until_parked();
+        }
     }
 }
