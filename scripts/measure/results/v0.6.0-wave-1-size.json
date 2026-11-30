@@ -1,0 +1,34 @@
+{
+  "run": "https://github.com/AindriuB/wisp/actions/runs/46531339226",
+  "run_id": 46531339226,
+  "built_commit": "91975e1dd9b5d02267f1e23fafa988b21a6f9e89",
+  "conclusion": "success on every target",
+  "note": "measure.yml dispatched on main 91975e1 (0.6.0 wave 1: tasks 200, 202, 203 merged). GUI built alone and with the CLI are identical on every target. Size is a tracked goal, not a gate, in 0.6.0.",
+  "baseline": {
+    "v0_5_0": "scripts/measure/results/v0.5.0-wave-3-size.json (run 44929534630, commit 58d75d8)"
+  },
+  "task_flag_threshold_bytes": 250000,
+  "flagged_tasks": [],
+  "per_task_deltas": "not available: no measure run exists between merges of 200, 202 and 203, so only the combined wave-1 delta against 0.5.0 is recorded. The combined Windows GUI delta is 13,312 B, far under 250,000 B, so no single task can exceed it.",
+  "cli_limit_bytes": 7340032,
+  "targets": {
+    "aarch64-apple-darwin": {
+      "gui_bytes": 12083616, "cli_bytes": 3667424,
+      "baseline_0_5_0_gui_bytes": 12067072, "gui_delta_vs_0_5_0_bytes": 16544,
+      "baseline_0_5_0_cli_bytes": 3667424, "cli_delta_vs_0_5_0_bytes": 0,
+      "cli_limit_bytes": 7340032, "cli_headroom_bytes": 3672608
+    },
+    "x86_64-pc-windows-msvc": {
+      "gui_bytes": 15837184, "cli_bytes": 4346880,
+      "baseline_0_5_0_gui_bytes": 15823872, "gui_delta_vs_0_5_0_bytes": 13312,
+      "baseline_0_5_0_cli_bytes": 4346880, "cli_delta_vs_0_5_0_bytes": 0,
+      "cli_limit_bytes": 7340032, "cli_headroom_bytes": 2993152
+    },
+    "x86_64-unknown-linux-gnu": {
+      "gui_bytes": 26542536, "cli_bytes": 6483064,
+      "baseline_0_5_0_gui_bytes": 26523592, "gui_delta_vs_0_5_0_bytes": 18944,
+      "baseline_0_5_0_cli_bytes": 6483064, "cli_delta_vs_0_5_0_bytes": 0,
+      "cli_limit_bytes": 7340032, "cli_headroom_bytes": 856968
+    }
+  }
+}
