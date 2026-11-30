@@ -57,3 +57,6 @@ or the icon set.
 - Restyling any view (sidebar 207, request bar 205, response 204, top and status bar 211).
 - Bundled fonts (Q2 decided: system fonts).
 - New `Settings` fields (zoom, layout).
+
+## Outcome
+Merged in PR #172 (merge e6ba7af, head 2e26e2e, one review round). The landing-site palette is in both themes with app tokens read through `ui::style` accessors, the spacing and radius scales and the button system (`primary`, `secondary`, `quiet`, `destructive`, `icon_button`) are in `ui/style.rs`, `ConfirmInPlace` is a pure state, and the icon set gained the 0.6.0 names. Open follow-up: `parse_hex` accepts a leading `+` (172-1, in PLAN).

@@ -20,7 +20,12 @@ than no plan.
 
 ### v0.6.0 (spec agreed 2026-11-21)
 
-Spec: `docs/plan/specs/2026-11-21-wisp-0-6-0.md` (lean-up and polish: visual language, body rendering and highlighting, resolved-URL preview, one Variables view, menu bar, first-run state). The user accepted all recommendations for Q1-Q9, including keeping the resolver's variable precedence. Tasks 200-214 are planned in six waves (`docs/plan/tasks/`). Wave 1 is 200 (design tokens and buttons), 201 (GPUI spike, done: outcome in the spec), 202 (core variable listing) and 203 (copy-as-curl core). Tasks 200, 202 and 203 are verified and in PRs awaiting merge; their records follow `/merged`.
+Spec: `docs/plan/specs/2026-11-21-wisp-0-6-0.md` (lean-up and polish: visual language, body rendering and highlighting, resolved-URL preview, one Variables view, menu bar, first-run state). The user accepted all recommendations for Q1-Q9, including keeping the resolver's variable precedence. Tasks 200-214 are planned in six waves (`docs/plan/tasks/`). Wave 1 is merged: 200 (design tokens and buttons, PR #172), 201 (GPUI spike, done: outcome in the spec), 202 (core variable listing, PR #173) and 203 (copy-as-curl core, PR #174), main at 343723e. Next is wave 2: 204 (body rendering and highlighting), 205 (resolved-URL preview and token cards), 206 (variables view) and 207 (sidebar and request subtabs); read the pre-wave fixes for 212 and 205 below first.
+
+### Fix before their waves start (from the PR #171 review)
+- [P3] 171-1: task 212 says `WISP_SCREEN` with 4 boards, but the spec's spike outcome says `WISP_SCENE` with 5 scenes. Align the task with the spec before 212 starts.
+- [P3] 171-2: task 205's AC4 must require an `ActivateToken` key binding, with a test (the spike found none by default).
+- [P3] 171-3: task 212's hook-inert check regex should require at least 3 tests.
 
 ### v0.5.0 (released 2026-11-21)
 
@@ -30,12 +35,20 @@ Task 199 (JSON assertion numbers compare by value, so `1` equals `1.0`; strings 
 
 **Workflow note:** `.claude/scripts/wt-new.sh` and `wt-list.sh` do not exist in this checkout, and the task files cite macOS `CARGO_TARGET_DIR` paths. Implementers used `git worktree add` and local target dirs; `/verify` on the Linux host cannot run `wisp-app` (no system fontconfig), so the full workspace suite runs only in CI.
 
+### Follow-ups from task 200 (design tokens and buttons; not scheduled)
+- [P3] 172-1: `parse_hex` accepts a leading `+` (`#+abcde`) instead of falling back to the default.
+
 ### Follow-ups from task 202 (core variable listing; not scheduled)
+- [P3] 173-1: `list_vars` reports uses from stale path entries that `resolve` never expands (same as f-3cjh below).
+- [P3] 173-2: the winner's secret flag ignores secrets used in an expansion that errored.
 - [P3] f-3cjh: `list_vars` lists a path-param entry the URL does not reference. With url `http://h/u/{id}` and path `[id="1", stale="{{x}}"]` it gives a row `x` with `used_at [PathParam("stale")]`, but resolve expands only path entries named by a `{param}` in the URL, so `x` is never sent (`crates/core/src/resolve/listing.rs:157`). Reachable through hand-edited or imported files.
 - [P3] f-jh7b: the unused-name pass does not apply the `Uses::note` filter. A layer var named `$uuid` (or `""`) becomes an unused row, against AC2 ("`$uuid`, `$timestamp` and other dynamic names are not rows"); `winner.sent` is None because `lookup_var` returns Dynamic (`listing.rs:236`).
 - [Note] f-xc4q: `collect_uses` (`listing.rs:151`) is a third field walk. `explain()` drops unset names and records nested uses at the top location, so it could not meet AC2/AC3. Keep the walk in step with `engine.rs` if resolve gains a field.
 
 ### Follow-ups from task 203 (copy as curl, core; not scheduled)
+- [P3] 174-3 (f-cja9): OAuth2 auth is dropped from the curl command with no note.
+- [P3] 174-4 (f-fgzd): the curl command ignores `verify_tls`, `follow_redirects` and the proxy.
+- [P3] f-hx4d: JSON-form masking uses `trim_matches('"')`, which also strips an escaped quote at the end of a secret.
 - [P3] f-pedt: a header with an empty value renders as `-H 'X-Empty: '`, which curl treats as a removal; an empty custom header needs `-H 'X-Empty;'`. For Accept or User-Agent it strips curl's default (`crates/core/src/curl.rs:76`). The fix changes the AC2 `-H` form, so it is the orchestrator's call.
 - [P3] f-6tx5: a multipart file path containing `;` (or `"`) renders as `-F 'f=@/tmp/a;b.txt'`; curl reads `;b.txt` as a part parameter. curl needs the name double-quoted inside the value (`f=@"/tmp/a;b.txt"`) (`curl.rs:135`). The fix changes the AC2 `-F` form.
 - [Note] 203 copies resolve's URL encoder instead of sharing it, so the two may drift. Keep them in step, or share one function when resolve is next touched.

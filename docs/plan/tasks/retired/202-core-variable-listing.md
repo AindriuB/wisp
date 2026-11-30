@@ -52,3 +52,6 @@ names that are set but unused. Pure, without GPUI, and with no resolver change.
 ## Out of scope
 - Any change to precedence, `VarSource`, `Scope`, `Request` or file formats (spec "Frozen types touched"; a need for one stops the task).
 - App code (205, 206) and per-variable descriptions.
+
+## Outcome
+Merged in PR #173 (merge 5a967ea, head a62e4f4). `wisp_core::resolve::list_vars` returns a `VarListing` with winning and shadowed values per name and the places each name is used, with redacting Debug; the resolver itself is unchanged apart from visibility. Follow-ups in PLAN: stale path entries (173-1, f-3cjh), the secret flag after an errored expansion (173-2), and f-jh7b and f-xc4q.
