@@ -9,6 +9,7 @@ pub mod assert;
 pub mod auth;
 pub mod body;
 pub mod cookies;
+pub mod curl;
 pub mod redact;
 pub mod request;
 pub mod resolve;
