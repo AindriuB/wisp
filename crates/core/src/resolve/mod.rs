@@ -78,6 +78,7 @@ impl std::fmt::Debug for ResolveWarning {
 }
 
 mod engine;
+mod listing;
 mod report;
 
 #[cfg(test)]
@@ -87,6 +88,7 @@ pub use engine::{
     DynamicSource, DynamicValue, Fresh, Placeholder, Recording, VarLookup, VarSource, lookup_var,
     resolve, resolve_with,
 };
+pub use listing::{VarEntry, VarListing, VarRow, list_vars};
 pub use report::{
     AuthApplication, AuthField, AuthKind, AuthReport, BodyKind, BodyReport, EnvReport,
     HeaderReport, HideReason, Origin, ParamKind, ParamReport, ReportWarning, ResolutionReport,
@@ -99,3 +101,6 @@ mod lookup_tests;
 
 #[cfg(test)]
 mod report_tests;
+
+#[cfg(test)]
+mod listing_tests;
