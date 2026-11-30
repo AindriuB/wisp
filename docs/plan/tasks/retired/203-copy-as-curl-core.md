@@ -48,3 +48,6 @@ caller asks to reveal them. The menu and copy wiring is task 209.
   1. f-gc3v — text bodies use `--data-raw`, multipart text parts `--form-string`; file parts keep `-F 'name=@path'`. Reason: curl reads a value starting with `@` or `<` as a local file path, so a shared collection could make a pasted command upload local files. AC2 changed, AC8 added.
   2. f-jy15 — HEAD renders as `--head`, not `-X HEAD`. Reason: `-X HEAD` makes curl wait for a body and hang. AC2 changed, AC8 added.
   3. f-06an (in scope, no AC change): masking must also cover the percent-encoded and form-encoded forms of each secret, because resolve encodes path params, query params and form bodies. Add a test with a secret containing `@` and a space, used in the path, the query and a form body.
+
+## Outcome
+Merged in PR #174 (merge 343723e, head 6c24bde, three review rounds). `wisp_core::curl::to_curl(req, secrets, reveal)` renders a prepared request as a curl command with secrets masked by default, including their percent-encoded and form-encoded forms (f-06an); text bodies use `--data-raw`, multipart text parts `--form-string` and HEAD uses `--head`. Not covered, and in PLAN: OAuth2 auth (f-cja9), `verify_tls`, `follow_redirects` and the proxy (f-fgzd), the JSON-form mask trim (f-hx4d), empty headers (f-pedt) and `;` in multipart paths (f-6tx5).
