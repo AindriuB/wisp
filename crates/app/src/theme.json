@@ -53,7 +53,7 @@
         "scrollbar.background": "#00000000",
         "scrollbar.thumb.background": "#5c61728c",
         "scrollbar.thumb.hover.background": "#5c6172cc",
-        "secondary.background": "#e8eaf0",
+        "secondary.background": "#ffffff",
         "secondary.active.background": "#e3e6fa",
         "secondary.foreground": "#1b1d26",
         "secondary.hover.background": "#e8eaf0",
@@ -130,19 +130,19 @@
         "hint.border": "#9da3dd",
         "syntax": {
           "attribute": {
-            "color": "#896f2d"
+            "color": "#7a5f1f"
           },
           "boolean": {
             "color": "#c5060b"
           },
           "comment": {
-            "color": "#0070e0"
+            "color": "#0062c4"
           },
           "comment.doc": {
-            "color": "#0070e0"
+            "color": "#0062c4"
           },
           "constant": {
-            "color": "#c5060b"
+            "color": "#8a5800"
           },
           "constructor": {
             "color": "#0433ff"
@@ -167,11 +167,23 @@
             "font_style": "normal"
           },
           "link_uri": {
-            "color": "#687090",
+            "color": "#5c6172",
             "font_style": "italic"
           },
           "number": {
             "color": "#0433ff"
+          },
+          "punctuation": {
+            "color": "#5c6172"
+          },
+          "punctuation.bracket": {
+            "color": "#5c6172"
+          },
+          "punctuation.delimiter": {
+            "color": "#5c6172"
+          },
+          "tag.doctype": {
+            "color": "#5c6172"
           },
           "string": {
             "color": "#036a07"
@@ -213,6 +225,22 @@
             "color": "#c5060b"
           }
         }
+      },
+      "wisp": {
+        "method.get": "#1c7543",
+        "method.post": "#8a5800",
+        "method.put": "#7a3fb5",
+        "method.delete": "#bb3329",
+        "method.patch": "#0b6a85",
+        "method.head": "#2f55c4",
+        "method.options": "#a8326f",
+        "chip.request": "#3f4bbd",
+        "chip.folder": "#8a5800",
+        "chip.environment": "#1c7543",
+        "chip.collection": "#9a3fa8",
+        "chip.secret": "#bb3329",
+        "filled_in": "#036a07",
+        "unsaved": "#8a5800"
       }
     },
     {
@@ -267,7 +295,7 @@
         "scrollbar.background": "#00000000",
         "scrollbar.thumb.background": "#9ba1b28c",
         "scrollbar.thumb.hover.background": "#9ba1b2cc",
-        "secondary.background": "#2b2e39",
+        "secondary.background": "#23262f",
         "secondary.active.background": "#2c3352",
         "secondary.foreground": "#e4e6ee",
         "secondary.hover.background": "#2b2e39",
@@ -347,7 +375,7 @@
             "color": "#7faef9"
           },
           "boolean": {
-            "color": "#cc9e00"
+            "color": "#d79cf0"
           },
           "comment": {
             "color": "#9d9d9d"
@@ -356,7 +384,7 @@
             "color": "#9d9d9d"
           },
           "constant": {
-            "color": "#cc9e00"
+            "color": "#6fc8e2"
           },
           "constructor": {
             "color": "#cba6f7"
@@ -385,7 +413,19 @@
             "font_style": "italic"
           },
           "number": {
-            "color": "#cc9e00"
+            "color": "#f0a878"
+          },
+          "punctuation": {
+            "color": "#9ba1b2"
+          },
+          "punctuation.bracket": {
+            "color": "#9ba1b2"
+          },
+          "punctuation.delimiter": {
+            "color": "#9ba1b2"
+          },
+          "tag.doctype": {
+            "color": "#9ba1b2"
           },
           "string": {
             "color": "#a3e09f"
@@ -425,6 +465,22 @@
             "color": "#419cff"
           }
         }
+      },
+      "wisp": {
+        "method.get": "#74d49e",
+        "method.post": "#e8b85c",
+        "method.put": "#c8a2f5",
+        "method.delete": "#f2877e",
+        "method.patch": "#6fc8e2",
+        "method.head": "#7d9bff",
+        "method.options": "#f0a0d0",
+        "chip.request": "#aab6ff",
+        "chip.folder": "#e8b85c",
+        "chip.environment": "#74d49e",
+        "chip.collection": "#d79cf0",
+        "chip.secret": "#f2877e",
+        "filled_in": "#a3e09f",
+        "unsaved": "#e8b85c"
       }
     }
   ]
