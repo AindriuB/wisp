@@ -2,7 +2,7 @@
 
 **Repo:** .
 **Round:** 0
-**Depends on:** 201, 203, 204, 205, 206, 207
+**Depends on:** 203, 204, 205, 206, 207
 **Owns:**
 - crates/app/src/main.rs
 - crates/app/src/menu.rs (new; declared from `main.rs`)
@@ -39,7 +39,7 @@ Send asks first when the request uses a variable with no value.
   - Environment: the environments with ⌘1…⌘9 (Ctrl elsewhere) for the first nine, Variables…, New environment…, Secrets storage › (Keychain, File: the same switch as 206's setting line).
   - View: Sidebar (show/hide), Layout, History, Cookies, Theme › (System, Light, Dark).
   - Wisp ›: Settings… › system trust, choose and clear CA file, confirm before send, history bodies, clear history.
-- [ ] AC3 **Windows and Linux.** The same menus render in the window by the 201 component (menu bar or top-left hamburger), keyboard-openable (Alt or F10 for a menu bar), until 211 places it in the top bar.
+- [ ] AC3 **Windows and Linux.** The same menus render in the window as gpui-component's `AppMenuBar`, fed by `GlobalState::set_app_menus` alongside `cx.set_menus`, keyboard-openable (Alt or F10), until 211 places it in the top bar. There is no hamburger fallback.
 - [ ] AC4 **Exhaustive.** A test asserts every `CommandId` maps to a menu item and every menu item with an action (except the Edit clipboard items and the environment list) has a `CommandId`, so the palette finds it.
 - [ ] AC5 **Copy as curl.** Builds the active request's prepared request through the Send path (`prepare`), then `to_curl` with the environment's secret values, `reveal = false`. "Copy as curl with secrets…" asks first ("This copies secret values to the clipboard") and copies with `reveal = true` only on confirm. A test with a known secret asserts the masked clipboard text lacks it.
 - [ ] AC6 **Send asks first.** When `list_vars` for the active request has a used row with no winner, Send shows "No value for: a, b. Send anyway?" with Send, Cancel and Open Variables. The decision is a pure function with tests; an existing guard confirmation still runs after it.
@@ -62,3 +62,8 @@ Send asks first when the request uses a variable with no value.
 ## Out of scope
 - The top bar, status bar, tab dots and first-run state (211); a settings window.
 - The items in AC9 unless the user adds them.
+
+## Amendments
+- 2026-11-30, before wave 2 (user decision):
+  1. Depends: 201 removed, leaving 203, 204, 205, 206, 207. Reason: 201 was a research spike; it is retired with its outcome on main, and rig will never mark it merged.
+  2. AC3 (spike fit): the Windows/Linux in-window menu is gpui-component `AppMenuBar`, fed by `GlobalState::set_app_menus` alongside `cx.set_menus`, with no hamburger fallback. Reason: the 201 outcome chose `AppMenuBar`, so the "menu bar or hamburger" choice is settled.
