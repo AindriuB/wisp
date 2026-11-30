@@ -42,9 +42,9 @@ caller asks to reveal them. The menu and copy wiring is task 209.
 - Windows `cmd` or PowerShell quoting; curl import (exists in storage).
 - The menu item, the copy action and the "reveal" confirmation (209).
 - A CLI `--curl` flag.
-- Finding f-06an (masking percent- and form-encoded forms of a secret): no spec change, handled outside this amendment.
 
 ## Amendments
 - 2026-11-30, after code review (user decision):
   1. f-gc3v — text bodies use `--data-raw`, multipart text parts `--form-string`; file parts keep `-F 'name=@path'`. Reason: curl reads a value starting with `@` or `<` as a local file path, so a shared collection could make a pasted command upload local files. AC2 changed, AC8 added.
   2. f-jy15 — HEAD renders as `--head`, not `-X HEAD`. Reason: `-X HEAD` makes curl wait for a body and hang. AC2 changed, AC8 added.
+  3. f-06an (in scope, no AC change): masking must also cover the percent-encoded and form-encoded forms of each secret, because resolve encodes path params, query params and form bodies. Add a test with a secret containing `@` and a space, used in the path, the query and a form body.
