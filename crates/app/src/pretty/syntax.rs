@@ -19,6 +19,8 @@ pub(crate) enum TokenKind {
     AttributeValue,
     Comment,
     Doctype,
+    /// Text between spans; no tokenizer lists it.
+    #[allow(dead_code)]
     Plain,
 }
 
@@ -116,7 +118,8 @@ impl Language for Json {
                 }
                 b'-' | b'0'..=b'9' => {
                     let start = i;
-                    while i < b.len() && matches!(b[i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+                    while i < b.len()
+                        && matches!(b[i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
                     {
                         i += 1;
                     }
@@ -219,7 +222,8 @@ impl Language for Markup {
                 i = self.attributes(b, j, &mut out);
                 let raw = self.html
                     && !closing
-                    && (name.eq_ignore_ascii_case(b"script") || name.eq_ignore_ascii_case(b"style"));
+                    && (name.eq_ignore_ascii_case(b"script")
+                        || name.eq_ignore_ascii_case(b"style"));
                 if raw {
                     i = find_close(b, i, name);
                 }
@@ -231,7 +235,12 @@ impl Language for Markup {
 
 impl Markup {
     /// Scans attributes and the tag's end from `i`; returns where scanning stops.
-    fn attributes(&self, b: &[u8], mut i: usize, out: &mut Vec<(Range<usize>, TokenKind)>) -> usize {
+    fn attributes(
+        &self,
+        b: &[u8],
+        mut i: usize,
+        out: &mut Vec<(Range<usize>, TokenKind)>,
+    ) -> usize {
         let n = b.len();
         while i < n {
             let c = b[i];
@@ -341,7 +350,9 @@ mod tests {
 
     #[test]
     fn json_unterminated_and_truncated() {
-        for t in ["\"abc", "\"abc\\", "{\"a\":", "[1, tru", "-", "\"é\\é", "\\"] {
+        for t in [
+            "\"abc", "\"abc\\", "{\"a\":", "[1, tru", "-", "\"é\\é", "\\",
+        ] {
             assert_valid(t, &Json.spans(t));
         }
         let v = json("\"abc");
@@ -407,8 +418,23 @@ mod tests {
     #[test]
     fn markup_malformed_input_never_panics() {
         for t in [
-            "<", "<a", "<a b=", "<a b=\"x", "<!--", "<!", "<?", "<![CDATA[", "< a>", "a < b", "<<<<",
-            "<a <b>", "<é", "<a é=\"→", "</", "<a/", "<script>",
+            "<",
+            "<a",
+            "<a b=",
+            "<a b=\"x",
+            "<!--",
+            "<!",
+            "<?",
+            "<![CDATA[",
+            "< a>",
+            "a < b",
+            "<<<<",
+            "<a <b>",
+            "<é",
+            "<a é=\"→",
+            "</",
+            "<a/",
+            "<script>",
         ] {
             for k in [ContentKind::Xml, ContentKind::Html] {
                 assert_valid(t, &for_kind(k).unwrap().spans(t));
@@ -433,7 +459,9 @@ mod tests {
         assert!(for_kind(ContentKind::Html).is_some());
         assert!(for_kind(ContentKind::Text).is_none());
         assert!(for_kind(ContentKind::Binary).is_none());
-        assert!(for_name("json").is_some() && for_name("xml").is_some() && for_name("html").is_some());
+        assert!(
+            for_name("json").is_some() && for_name("xml").is_some() && for_name("html").is_some()
+        );
         assert!(for_name("rust").is_none());
     }
 

@@ -103,10 +103,7 @@ mod tests {
     fn runs_cover_the_range_and_clip_spans() {
         let spans = vec![(2..5, TokenKind::String), (7..9, TokenKind::Number)];
         let runs = style_runs(&spans, &(3..8), |k| k == TokenKind::String);
-        assert_eq!(
-            runs,
-            vec![(3..5, true), (5..7, false), (7..8, false)]
-        );
+        assert_eq!(runs, vec![(3..5, true), (5..7, false), (7..8, false)]);
         let runs = style_runs(&spans, &(0..2), |_| true);
         assert_eq!(runs, vec![(0..2, false)]);
     }

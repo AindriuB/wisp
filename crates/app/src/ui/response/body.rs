@@ -1,16 +1,18 @@
 //! Body sub-tab: Pretty|Raw toggle, paged raw viewer and Save.
 
 use std::io::Write as _;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::{
     ClipboardItem, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement, Render, ScrollStrategy, SharedString, Size, Styled,
-    Subscription, Window, div, px, size,
+    KeyDownEvent, MouseButton, ParentElement, Pixels, Render, ScrollStrategy, SharedString, Size,
+    Styled, StyledText, Subscription, Window, canvas, div, px, size,
 };
 use gpui_component::IconName;
 use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::input::HighlightStyleResolver as _;
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::spinner::Spinner;
 use gpui_component::{
@@ -19,12 +21,20 @@ use gpui_component::{
 use wisp_core::body::{BodyHandle, BodyId, BodyStore};
 
 use crate::pager::{RAW_DISPLAY_CAP, Utf8Decoder, page};
+use crate::pretty::syntax::{Language, TokenKind, for_kind};
 use crate::pretty::{ContentKind, content_kind, pretty_json};
 use crate::tab::{BodyView, Phase, RequestTab, TabEvent};
 use crate::ui::response::{error_text, error_words};
+use crate::ui::style::{SPACE_2, SPACE_3};
 use crate::workspace::{Workspace, WorkspaceEvent};
 
 const LINE_HEIGHT: f32 = 18.0;
+/// Size of the monospace text; the char width that wrapping uses is measured at it.
+const MONO_SIZE: Pixels = px(13.0);
+/// Bodies over this are coloured off the UI thread.
+const SYNC_COLOUR_LIMIT: usize = 64 * 1024;
+/// Columns a tab takes when counting a line's width.
+const TAB_COLS: usize = 4;
 /// Longer lines are split so one element never holds megabytes of text.
 const MAX_LINE: usize = 2000;
 /// Load the next page when the visible range is this close to the end.
@@ -160,6 +170,181 @@ fn split_lines(text: &str) -> Vec<SharedString> {
     lines
 }
 
+/// Colour spans of every line, offsets local to the line.
+type LineSpan = (Range<usize>, TokenKind);
+type LineSpans = Vec<Vec<LineSpan>>;
+
+/// Colouring is on only for a kind with a tokenizer, within the display cap and `pretty_limit`.
+fn colour_allowed(kind: Option<ContentKind>, len: u64, limit: u64, cap: u64) -> bool {
+    kind.and_then(for_kind).is_some() && len <= limit && len <= cap
+}
+
+/// Splits spans over the text (the lines joined by `\n`) into per-line spans.
+fn per_line_spans(lines: &[SharedString], spans: &[(Range<usize>, TokenKind)]) -> LineSpans {
+    let mut starts = Vec::with_capacity(lines.len());
+    let mut at = 0;
+    for l in lines {
+        starts.push(at);
+        at += l.len() + 1;
+    }
+    let mut out: LineSpans = vec![Vec::new(); lines.len()];
+    for (r, kind) in spans {
+        let mut start = r.start;
+        let mut li = starts.partition_point(|&x| x <= start).saturating_sub(1);
+        while start < r.end && li < lines.len() {
+            let line_end = starts[li] + lines[li].len();
+            let end = r.end.min(line_end);
+            if end > start {
+                out[li].push((start - starts[li]..end - starts[li], *kind));
+            }
+            start = line_end + 1;
+            li += 1;
+        }
+    }
+    out
+}
+
+fn colour_with(lang: &dyn Language, lines: &[SharedString]) -> LineSpans {
+    let text = join_lines(lines);
+    per_line_spans(lines, &lang.spans(&text))
+}
+
+fn colour_lines(kind: Option<ContentKind>, lines: &[SharedString]) -> Option<LineSpans> {
+    Some(colour_with(for_kind(kind?)?, lines))
+}
+
+fn join_lines(lines: &[SharedString]) -> String {
+    lines
+        .iter()
+        .map(|l| l.as_ref())
+        .collect::<Vec<&str>>()
+        .join("\n")
+}
+
+/// One colouring pass at a time per view; a result for an older pass is dropped.
+#[derive(Default)]
+struct Colour {
+    pass: u64,
+    started: bool,
+    spans: Option<LineSpans>,
+}
+
+impl Colour {
+    /// Forgets everything and invalidates any pass still running.
+    fn reset(&mut self) {
+        self.pass += 1;
+        self.started = false;
+        self.spans = None;
+    }
+
+    fn begin(&mut self) -> u64 {
+        self.started = true;
+        self.pass
+    }
+
+    /// Stores `spans` when `pass` is still the current pass.
+    fn accept(&mut self, pass: u64, spans: Option<LineSpans>) -> bool {
+        if self.started && pass == self.pass {
+            self.spans = spans;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn line(&self, i: usize) -> &[(Range<usize>, TokenKind)] {
+        self.spans
+            .as_ref()
+            .and_then(|s| s.get(i))
+            .map_or(&[], Vec::as_slice)
+    }
+}
+
+/// Terminal cells a char takes; East Asian wide and emoji count two.
+fn cell_width(c: char) -> usize {
+    match c {
+        '\t' => TAB_COLS,
+        c if c.is_control() => 1,
+        '\u{1100}'..='\u{115F}'
+        | '\u{2E80}'..='\u{A4CF}'
+        | '\u{AC00}'..='\u{D7A3}'
+        | '\u{F900}'..='\u{FAFF}'
+        | '\u{FE30}'..='\u{FE6F}'
+        | '\u{FF00}'..='\u{FF60}'
+        | '\u{FFE0}'..='\u{FFE6}'
+        | '\u{1F300}'..='\u{1F64F}'
+        | '\u{1F900}'..='\u{1F9FF}'
+        | '\u{20000}'..='\u{3FFFD}' => 2,
+        _ => 1,
+    }
+}
+
+/// Byte ranges of the display rows of `line` at `cols` columns: always at least one,
+/// each on char boundaries. A char wider than the panel gets a row to itself.
+fn wrap_ranges(line: &str, cols: usize) -> Vec<Range<usize>> {
+    let cols = cols.max(1);
+    let mut out = Vec::new();
+    let (mut start, mut used) = (0, 0);
+    for (i, c) in line.char_indices() {
+        let w = cell_width(c);
+        if used + w > cols && i > start {
+            out.push(start..i);
+            start = i;
+            used = 0;
+        }
+        used += w;
+    }
+    out.push(start..line.len());
+    out
+}
+
+/// `wrap_ranges(..).len()` without building the ranges.
+fn row_count(line: &str, cols: usize) -> usize {
+    let cols = cols.max(1);
+    let (mut rows, mut used) = (1, 0);
+    for c in line.chars() {
+        let w = cell_width(c);
+        if used + w > cols && used > 0 {
+            rows += 1;
+            used = 0;
+        }
+        used += w;
+    }
+    rows
+}
+
+/// What the gutter shows on display row `row` of logical line `index`:
+/// the 1-based number on the first row only.
+fn gutter_label(index: usize, row: usize) -> Option<usize> {
+    (row == 0).then_some(index + 1)
+}
+
+/// Columns that fit a text area `text_width` wide.
+fn columns_for(text_width: Pixels, ch: Pixels) -> usize {
+    if ch <= px(0.) {
+        return 1;
+    }
+    (text_width / ch).max(1.0).floor() as usize
+}
+
+/// The part of `spans` inside `chunk`, offsets relative to the chunk.
+fn chunk_runs(
+    spans: &[(Range<usize>, TokenKind)],
+    chunk: &Range<usize>,
+) -> Vec<(Range<usize>, TokenKind)> {
+    let first = spans.partition_point(|(r, _)| r.end <= chunk.start);
+    spans[first..]
+        .iter()
+        .take_while(|(r, _)| r.start < chunk.end)
+        .map(|(r, k)| {
+            (
+                r.start.max(chunk.start) - chunk.start..r.end.min(chunk.end) - chunk.start,
+                *k,
+            )
+        })
+        .collect()
+}
+
 enum Pretty {
     Idle,
     Working,
@@ -187,6 +372,13 @@ pub struct BodyPane {
     probing: bool,
     pretty: Pretty,
     raw: Raw,
+    pretty_colour: Colour,
+    raw_colour: Colour,
+    /// Width of the list area as last painted, zero until the first paint.
+    width: Pixels,
+    cols: usize,
+    /// What `sizes` was computed for: view, item count and columns.
+    sizes_key: Option<(&'static str, usize, usize)>,
     sizes: Rc<Vec<Size<gpui::Pixels>>>,
     scroll: gpui_component::VirtualListScrollHandle,
     focus: FocusHandle,
@@ -217,6 +409,11 @@ impl BodyPane {
             probing: false,
             pretty: Pretty::Idle,
             raw: Raw::default(),
+            pretty_colour: Colour::default(),
+            raw_colour: Colour::default(),
+            width: px(0.),
+            cols: 80,
+            sizes_key: None,
             sizes: Rc::new(Vec::new()),
             scroll: gpui_component::VirtualListScrollHandle::new(),
             focus,
@@ -241,7 +438,10 @@ impl BodyPane {
             self.probing = false;
             self.pretty = Pretty::Idle;
             self.raw = Raw::default();
+            self.pretty_colour.reset();
+            self.raw_colour.reset();
             self.pending_jump_end = false;
+            self.sizes_key = None;
             self.sizes = Rc::new(Vec::new());
         }
         cx.notify();
@@ -282,9 +482,46 @@ impl BodyPane {
             if matches!(self.pretty, Pretty::Idle) {
                 self.start_pretty(handle, cx);
             }
-        } else if self.raw.lines.is_empty() && self.raw.partial.is_empty() {
-            self.load_more(cx);
+        } else {
+            if self.raw.lines.is_empty() && self.raw.partial.is_empty() {
+                self.load_more(cx);
+            }
+            self.maybe_colour_raw(handle, cx);
         }
+    }
+
+    /// Colours the raw lines once they are all loaded, within the cap and limit.
+    fn maybe_colour_raw(&mut self, handle: BodyHandle, cx: &mut Context<Self>) {
+        if !self.raw.done || self.raw.capped || self.raw_colour.started {
+            return;
+        }
+        let limit = self.workspace.read(cx).settings.pretty_limit;
+        if !colour_allowed(self.kind, handle.len, limit, RAW_DISPLAY_CAP) {
+            return;
+        }
+        let Some(lang) = self.kind.and_then(for_kind) else {
+            return;
+        };
+        let pass = self.raw_colour.begin();
+        let lines = self.raw.lines.clone();
+        let total: usize = lines.iter().map(|l| l.len() + 1).sum();
+        if total <= SYNC_COLOUR_LIMIT {
+            let spans = colour_with(lang, &lines);
+            self.raw_colour.accept(pass, Some(spans));
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let spans = cx
+                .background_executor()
+                .spawn(async move { colour_with(lang, &lines) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.is_current(handle.id) && this.raw_colour.accept(pass, Some(spans)) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn probe(&self, handle: BodyHandle, cx: &mut Context<Self>) {
@@ -310,6 +547,8 @@ impl BodyPane {
 
     fn start_pretty(&mut self, handle: BodyHandle, cx: &mut Context<Self>) {
         self.pretty = Pretty::Working;
+        let pass = self.pretty_colour.begin();
+        let kind = self.kind;
         let store = self.store(cx);
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -325,18 +564,21 @@ impl BodyPane {
                         index += 1;
                     }
                     pretty_json(&bytes)
-                        .map(|s| split_lines(&s))
+                        .map(|s| {
+                            let lines = split_lines(&s);
+                            let spans = colour_lines(kind, &lines);
+                            (lines, spans)
+                        })
                         .map_err(|e| format!("{} (at byte {})", e.message, e.offset))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.is_current(handle.id) {
-                    this.set_sizes(match &result {
-                        Ok(lines) => lines.len(),
-                        Err(_) => 0,
-                    });
                     this.pretty = match result {
-                        Ok(lines) => Pretty::Ready(lines),
+                        Ok((lines, spans)) => {
+                            this.pretty_colour.accept(pass, spans);
+                            Pretty::Ready(lines)
+                        }
                         Err(e) => Pretty::Failed(e),
                     };
                     cx.notify();
@@ -344,10 +586,6 @@ impl BodyPane {
             });
         })
         .detach();
-    }
-
-    fn set_sizes(&mut self, n: usize) {
-        self.sizes = Rc::new(vec![size(px(1.), px(LINE_HEIGHT)); n]);
     }
 
     /// Reads the next page of the raw view on the background executor.
@@ -391,8 +629,6 @@ impl BodyPane {
                         this.raw.done = true;
                     }
                 }
-                let n = this.raw.lines.len() + 2;
-                this.set_sizes(n);
                 this.advance_jump(cx);
                 cx.notify();
             });
@@ -472,11 +708,9 @@ impl BodyPane {
             push_line(&mut raw.lines, &partial);
         }
         raw.done = true;
-        let n = raw.lines.len() + 2;
-        self.set_sizes(n);
     }
 
-    fn save(&mut self, cx: &mut Context<Self>) {
+    pub fn save(&mut self, cx: &mut Context<Self>) {
         let Some(handle) = self.body else { return };
         let store = self.store(cx);
         let workspace = self.workspace.clone();
@@ -512,14 +746,77 @@ impl BodyPane {
         .detach();
     }
 
+    /// Records the list area's width; a change re-wraps the rows.
+    fn set_width(&mut self, width: Pixels, cx: &mut Context<Self>) {
+        if (width - self.width).abs() > px(0.5) {
+            self.width = width;
+            cx.notify();
+        }
+    }
+
+    /// The text of item `i` of the view on screen, with its line number when it is a body line.
+    fn item(&self, pretty: bool, i: usize) -> (Option<SharedString>, &[LineSpan], bool) {
+        if pretty {
+            if let Pretty::Ready(lines) = &self.pretty {
+                return (
+                    lines.get(i).cloned(),
+                    self.pretty_colour.line(i),
+                    i < lines.len(),
+                );
+            }
+            return (None, &[], false);
+        }
+        (
+            self.raw_item(i),
+            self.raw_colour.line(i),
+            i < self.raw.lines.len(),
+        )
+    }
+
     fn lines_view(
         &mut self,
         id: &'static str,
         count: usize,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        if self.sizes.len() != count {
-            self.set_sizes(count);
+        let mono = cx.theme().mono_font_family.clone();
+        let text_system = window.text_system();
+        let ch = text_system
+            .ch_width(
+                text_system.resolve_font(&gpui::font(mono.clone())),
+                MONO_SIZE,
+            )
+            .unwrap_or(px(8.));
+        let numbered = if id == "pretty-lines" {
+            count
+        } else {
+            self.raw.lines.len()
+        };
+        let digits = numbered.max(1).to_string().len().max(2);
+        let gutter = ch * digits as f32 + SPACE_2;
+        let width = if self.width > px(0.) {
+            self.width
+        } else {
+            window.viewport_size().width
+        };
+        // Row padding on both sides, the gutter and room for the scrollbar.
+        let text_width = width - gutter - SPACE_2 * 2.0 - SPACE_3;
+        let cols = columns_for(text_width, ch);
+        self.cols = cols;
+        let pretty = id == "pretty-lines";
+        if self.sizes_key != Some((id, count, cols)) {
+            let sizes = (0..count)
+                .map(|i| {
+                    let rows = match self.item(pretty, i).0 {
+                        Some(t) => row_count(&t, cols),
+                        None => 1,
+                    };
+                    size(px(1.), px(LINE_HEIGHT * rows as f32))
+                })
+                .collect();
+            self.sizes = Rc::new(sizes);
+            self.sizes_key = Some((id, count, cols));
         }
         let sizes = self.sizes.clone();
         let list = v_virtual_list(cx.entity(), id, sizes, move |this, range, _window, cx| {
@@ -535,30 +832,77 @@ impl BodyPane {
             }
             let mono = cx.theme().mono_font_family.clone();
             let muted = cx.theme().muted_foreground;
-            let pretty = if let Pretty::Ready(l) = &this.pretty {
-                this.showing_pretty(cx).then_some(l)
-            } else {
-                None
-            };
+            let syntax = cx.theme().highlight_theme.clone();
+            let cols = this.cols;
+            let pretty = this.showing_pretty(cx);
             range
                 .map(|i| {
-                    let text = match pretty {
-                        Some(lines) => lines.get(i).cloned(),
-                        None => this.raw_item(i),
+                    let (text, spans, numbered) = this.item(pretty, i);
+                    let text = text.unwrap_or_default();
+                    let chunks = wrap_ranges(&text, cols);
+                    let rows = chunks.len();
+                    let body = chunks.into_iter().map(|chunk| {
+                        let piece = text[chunk.clone()].to_string();
+                        let runs: Vec<_> = chunk_runs(spans, &chunk)
+                            .into_iter()
+                            .filter_map(|(r, k)| {
+                                let style = syntax.style(k.theme_name()?)?;
+                                Some((r, style))
+                            })
+                            .collect();
+                        let row = div().h(px(LINE_HEIGHT)).whitespace_nowrap();
+                        if runs.is_empty() {
+                            row.child(piece)
+                        } else {
+                            row.child(StyledText::new(piece).with_highlights(runs))
+                        }
+                    });
+                    let label = if numbered {
+                        gutter_label(i, 0).map(|n| n.to_string())
+                    } else {
+                        None
                     };
-                    let is_note = pretty.is_none() && i >= this.raw.lines.len();
+                    let is_note = !numbered;
                     div()
-                        .h(px(LINE_HEIGHT))
-                        .px_2()
+                        .flex()
+                        .h(px(LINE_HEIGHT * rows as f32))
+                        .px(SPACE_2)
                         .font_family(mono.clone())
-                        .text_sm()
-                        .whitespace_nowrap()
+                        .text_size(MONO_SIZE)
+                        .line_height(px(LINE_HEIGHT))
                         .when_note(is_note, muted)
-                        .child(text.unwrap_or_default())
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(gutter)
+                                .pr(SPACE_2)
+                                .text_right()
+                                .text_color(muted)
+                                .children(label),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .flex()
+                                .flex_col()
+                                .children(body),
+                        )
                 })
                 .collect::<Vec<_>>()
         })
         .track_scroll(&self.scroll);
+        // The canvas reports the area's width so wrapping follows the window.
+        let view = cx.entity();
+        let probe = canvas(
+            move |bounds, _, cx| {
+                view.update(cx, |this, cx| this.set_width(bounds.size.width, cx));
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
         // v_virtual_list has no scrollbar of its own, so the list sits in a
         // relative wrapper and the shared handle drives a vertical scrollbar
         // layer (ScrollableElement::vertical_scrollbar, as in scroll/scrollable.rs).
@@ -566,9 +910,22 @@ impl BodyPane {
             .id(SharedString::from(format!("{id}-scroll")))
             .relative()
             .size_full()
+            .child(probe)
             .child(list)
             .vertical_scrollbar(&self.scroll)
             .into_any_element()
+    }
+
+    /// The text on screen, joined by newlines; a capped raw view copies what is shown.
+    pub fn displayed_text(&self, cx: &Context<Self>) -> String {
+        match &self.pretty {
+            Pretty::Ready(lines) if self.showing_pretty(cx) => join_lines(lines),
+            _ => join_lines(&self.raw.lines),
+        }
+    }
+
+    pub fn copy_displayed(&self, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(self.displayed_text(cx)));
     }
 
     fn raw_item(&self, i: usize) -> Option<SharedString> {
@@ -624,7 +981,7 @@ fn write_pages(
 }
 
 impl Render for BodyPane {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure(cx);
         if self.tab.read(cx).response.phase == Phase::Failed {
             return self.error_panel(cx).into_any_element();
@@ -663,7 +1020,6 @@ impl Render for BodyPane {
             .ghost()
             .selected(!pretty_shown)
             .on_click(move |_, _, cx| tab2.update(cx, |t, cx| set_view(t, BodyView::Raw, cx)));
-        let save = cx.listener(|this, _, _, cx| this.save(cx));
         let toolbar = div()
             .flex()
             .items_center()
@@ -671,13 +1027,7 @@ impl Render for BodyPane {
             .p_1()
             .child(pretty_btn)
             .child(raw_btn)
-            .child(div().flex_1())
-            .child(
-                Button::new("save-body")
-                    .label("Save")
-                    .small()
-                    .on_click(save),
-            );
+            .child(div().flex_1());
 
         let mut root = div().flex().flex_col().size_full().child(toolbar);
         if let Pretty::Failed(e) = &self.pretty
@@ -703,10 +1053,14 @@ impl Render for BodyPane {
                 Pretty::Ready(l) => l.len(),
                 _ => 0,
             };
-            div().flex_1().child(self.lines_view("pretty-lines", n, cx))
+            div()
+                .flex_1()
+                .child(self.lines_view("pretty-lines", n, window, cx))
         } else {
             let n = self.raw.lines.len() + 2;
-            div().flex_1().child(self.lines_view("raw-lines", n, cx))
+            div()
+                .flex_1()
+                .child(self.lines_view("raw-lines", n, window, cx))
         };
         root.id("body-pane")
             .track_focus(&self.focus)
@@ -771,6 +1125,113 @@ fn set_view(t: &mut RequestTab, view: BodyView, cx: &mut Context<RequestTab>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn lines(v: &[&str]) -> Vec<SharedString> {
+        v.iter()
+            .map(|s| SharedString::from(s.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn the_cap_and_limit_disable_colouring() {
+        let json = Some(ContentKind::Json);
+        let (limit, cap) = (5 << 20, 4 << 20);
+        assert!(colour_allowed(json, 1000, limit, cap));
+        assert!(colour_allowed(json, cap, limit, cap));
+        assert!(!colour_allowed(json, cap + 1, limit, cap));
+        assert!(!colour_allowed(json, 2000, 1000, cap));
+        assert!(!colour_allowed(Some(ContentKind::Text), 10, limit, cap));
+        assert!(!colour_allowed(None, 10, limit, cap));
+        assert!(colour_allowed(Some(ContentKind::Html), 10, limit, cap));
+    }
+
+    #[test]
+    fn wrapped_rows_are_numbered_once() {
+        let line = "x".repeat(25);
+        let rows = wrap_ranges(&line, 10);
+        assert_eq!(rows, vec![0..10, 10..20, 20..25]);
+        assert_eq!(row_count(&line, 10), 3);
+        let labels: Vec<_> = (0..rows.len()).map(|r| gutter_label(4, r)).collect();
+        assert_eq!(labels, vec![Some(5), None, None]);
+        assert_eq!(wrap_ranges("", 10), vec![0..0]);
+        assert_eq!(row_count("", 10), 1);
+        assert_eq!(row_count("0123456789", 10), 1);
+    }
+
+    #[test]
+    fn wrapping_respects_char_boundaries_and_width() {
+        let t = "añ→日本語x";
+        for cols in 1..12 {
+            let rows = wrap_ranges(t, cols);
+            assert_eq!(rows.len(), row_count(t, cols), "cols {cols}");
+            let mut at = 0;
+            for r in &rows {
+                assert_eq!(r.start, at);
+                assert!(t.is_char_boundary(r.end));
+                at = r.end;
+            }
+            assert_eq!(at, t.len());
+        }
+        // Each wide char takes two columns.
+        assert_eq!(wrap_ranges("日本語", 4), vec![0..6, 6..9]);
+    }
+
+    #[test]
+    fn columns_follow_the_width() {
+        assert_eq!(columns_for(px(100.), px(10.)), 10);
+        assert_eq!(columns_for(px(105.), px(10.)), 10);
+        assert_eq!(columns_for(px(-5.), px(10.)), 1);
+        assert_eq!(columns_for(px(100.), px(0.)), 1);
+        // A narrower panel gives more rows for the same line.
+        assert!(
+            row_count(&"x".repeat(100), columns_for(px(200.), px(10.)))
+                > row_count(&"x".repeat(100), columns_for(px(600.), px(10.)))
+        );
+    }
+
+    #[test]
+    fn a_stale_colour_result_is_dropped() {
+        let mut c = Colour::default();
+        let first = c.begin();
+        c.reset();
+        let second = c.begin();
+        assert!(!c.accept(first, Some(vec![vec![]])));
+        assert!(c.spans.is_none());
+        assert!(c.accept(second, Some(vec![vec![]])));
+        assert!(c.spans.is_some());
+        // A pass that was never started accepts nothing.
+        let mut idle = Colour::default();
+        assert!(!idle.accept(0, Some(Vec::new())));
+    }
+
+    #[test]
+    fn spans_split_across_lines() {
+        let l = lines(&["{\"a\": \"x", "y\"}"]);
+        let text = join_lines(&l);
+        let spans = for_kind(ContentKind::Json).unwrap().spans(&text);
+        let per = per_line_spans(&l, &spans);
+        assert_eq!(per.len(), 2);
+        assert!(
+            per[0]
+                .iter()
+                .any(|(r, k)| *k == TokenKind::String && r.end == l[0].len())
+        );
+        assert!(
+            per[1]
+                .iter()
+                .any(|(r, k)| *k == TokenKind::String && r.start == 0 && r.end == 2)
+        );
+    }
+
+    #[test]
+    fn chunk_runs_clip_to_the_chunk() {
+        let spans = vec![(0..4, TokenKind::Tag), (6..12, TokenKind::String)];
+        assert_eq!(
+            chunk_runs(&spans, &(2..8)),
+            vec![(0..2, TokenKind::Tag), (4..6, TokenKind::String)]
+        );
+        assert!(chunk_runs(&spans, &(4..6)).is_empty());
+    }
 
     fn save_fixture() -> (BodyStore, BodyHandle, std::path::PathBuf) {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
