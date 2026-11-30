@@ -20,6 +20,7 @@ no row is one `planner` cannot find, and will re-plan.
 
 | Date | Task IDs | Summary | Heading (grep this exact string) |
 |---|---|---|---|
+| 2026-11-30 | 201 | spike: in-crate JSON highlighter behind `trait Language` (+16,528 B vs syntect +1,107,088 B), per-row-height wrapping for the response list, `AppMenuBar` for in-window menus, `InlineToken` token cards, `WISP_SCENE` CI screens | ## 2026-11-30 — GPUI limits spike for 0.6.0 (task 201) |
 | 2026-11-21 | 198 | 0.5.0 head measured (Windows GUI 15,823,872 B, under soft line and gate; CLIs under 7 MiB) and release dry run green with three archives | ## 2026-11-21 — 0.5.0 size measured and release dry run (task 198) |
 | 2026-11-21 | 197 | README, cli.md and architecture.md match 0.5.0 (compare, GraphQL, Postman checks, private CA trust, macOS PATH, binding trust assumptions); 99 hardening ACs ticked | ## 2026-11-21 — 0.5.0 user and reader docs (task 197) |
 | 2026-11-20 | 196 | exit-5 canary flake fixed (port 0, not a dropped ephemeral port); snapshot names an unreadable environment; `== recent ==` shows request paths; `fsize` bounded; boundary check catches path-qualified and aliased `resolve` | ## 2026-11-20 — CLI `run` flake fixed and CLI follow-ups closed (task 196) |
