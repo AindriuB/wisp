@@ -23,12 +23,18 @@ fn encode(s: &str) -> String {
 /// Renders `req` as one curl command. With `reveal == false`, every value in `secrets`
 /// becomes `<secret>` and credential-bearing fields become `<redacted>`.
 pub fn to_curl(req: &PreparedRequest, secrets: &[&str], reveal: bool) -> String {
-    // Resolve percent-encodes path, query and form values, so mask those forms too.
+    // Resolve percent-encodes path, query and form values, JSON-escapes GraphQL bodies and
+    // base64s Basic auth (inside a redacted header), so mask every form it can emit.
     let mut owned: Vec<String> = Vec::new();
     for s in secrets.iter().filter(|s| !s.is_empty()) {
         let enc = encode(s);
         let form = enc.replace("%20", "+");
-        for v in [s.to_string(), enc, form] {
+        // Catch-all path params are encoded one `/`-separated segment at a time.
+        let segs = s.split('/').map(encode).collect::<Vec<_>>().join("/");
+        // GraphQL bodies are serialised as JSON: string contents without the quotes.
+        let json = serde_json::to_string(s).unwrap_or_default();
+        let json = json.trim_matches('"').to_string();
+        for v in [s.to_string(), enc, form, segs, json] {
             if !owned.contains(&v) {
                 owned.push(v);
             }
@@ -604,5 +610,30 @@ mod tests {
             assert!(!out.contains(leak), "{leak}: {out}");
         }
         assert_eq!(out.matches("<secret>").count(), 4, "{out}");
+    }
+
+    #[test]
+    fn masks_json_escaped_graphql_secret() {
+        const S: &str = "pa\"ss\\1";
+        let mut r = base();
+        r.method = Method::Post;
+        let body = serde_json::json!({ "query": format!("{{ login(pw: \"{S}\") }}") }).to_string();
+        assert!(body.contains("pa\\\"ss\\\\1"), "{body}");
+        r.body = PreparedBody::Bytes(body.into_bytes());
+        let out = to_curl(&r, &[S], false);
+        assert!(!out.contains("pa\\\"ss"), "{out}");
+        assert!(!out.contains("ss\\\\1"), "{out}");
+        assert!(out.contains("<secret>"), "{out}");
+    }
+
+    #[test]
+    fn masks_per_segment_encoded_catch_all_secret() {
+        const S: &str = "ab+/cd=";
+        let mut r = base();
+        r.url = "https://example.com/f/ab%2B/cd%3D/x".into();
+        let out = to_curl(&r, &[S], false);
+        assert!(!out.contains("ab%2B"), "{out}");
+        assert!(!out.contains("cd%3D"), "{out}");
+        assert!(out.contains("/f/<secret>/x"), "{out}");
     }
 }
