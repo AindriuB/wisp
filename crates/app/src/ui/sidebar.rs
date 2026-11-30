@@ -658,7 +658,7 @@ impl Sidebar {
         let theme = cx.theme();
         let (hover, active_bg, muted, ring) = (
             theme.list_hover,
-            theme.primary.opacity(0.18),
+            theme.secondary_active,
             theme.muted_foreground,
             theme.ring,
         );
