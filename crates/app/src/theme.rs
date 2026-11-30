@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use gpui::{App, Hsla, Rgba, Window};
+use gpui::{App, Global, Hsla, Rgba, Window};
 use gpui_component::theme::{Theme, ThemeConfig, ThemeMode as ComponentMode, ThemeSet};
 
 use crate::settings::ThemeMode;
@@ -21,6 +21,156 @@ const LIST_ACTIVE_ALPHA: f32 = 0.2;
 #[cfg(test)]
 const SELECTION_ALPHA: f32 = 0.3;
 
+/// HTTP methods that have their own colour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // consumed by the 0.6.0 view tasks
+pub enum MethodToken {
+    Get,
+    Post,
+    Put,
+    Delete,
+    Patch,
+    Head,
+    Options,
+}
+
+/// Where a variable or setting comes from, for scope chips.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // consumed by the 0.6.0 view tasks
+pub enum ChipToken {
+    Request,
+    Folder,
+    Environment,
+    Collection,
+    Secret,
+}
+
+/// App tokens that gpui-component's `ThemeConfig` has no key for: the
+/// per-theme `"wisp"` object in `theme.json`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AppTokens {
+    pub method: [Hsla; 7],
+    pub chip: [Hsla; 5],
+    /// Resolved-URL "filled-in" text.
+    pub filled_in: Hsla,
+    /// The unsaved-changes dot.
+    pub unsaved: Hsla,
+}
+
+/// Names of the tokens in the `"wisp"` object, with the dark and light
+/// defaults a missing or malformed entry falls back to.
+const APP_TOKENS: [(&str, &str, &str); 14] = [
+    ("method.get", "#74d49e", "#1c7543"),
+    ("method.post", "#e8b85c", "#8a5800"),
+    ("method.put", "#c8a2f5", "#7a3fb5"),
+    ("method.delete", "#f2877e", "#bb3329"),
+    ("method.patch", "#6fc8e2", "#0b6a85"),
+    ("method.head", "#7d9bff", "#2f55c4"),
+    ("method.options", "#f0a0d0", "#a8326f"),
+    ("chip.request", "#aab6ff", "#3f4bbd"),
+    ("chip.folder", "#e8b85c", "#8a5800"),
+    ("chip.environment", "#74d49e", "#1c7543"),
+    ("chip.collection", "#d79cf0", "#9a3fa8"),
+    ("chip.secret", "#f2877e", "#bb3329"),
+    ("filled_in", "#a3e09f", "#036a07"),
+    ("unsaved", "#e8b85c", "#8a5800"),
+];
+
+fn parse_hex(s: &str) -> Option<Hsla> {
+    let h = s.strip_prefix('#')?;
+    if !h.is_ascii() || !(h.len() == 6 || h.len() == 8) {
+        return None;
+    }
+    let n = u32::from_str_radix(h, 16).ok()?;
+    let rgba = if h.len() == 8 {
+        Rgba {
+            r: ((n >> 24) & 0xff) as f32 / 255.0,
+            g: ((n >> 16) & 0xff) as f32 / 255.0,
+            b: ((n >> 8) & 0xff) as f32 / 255.0,
+            a: (n & 0xff) as f32 / 255.0,
+        }
+    } else {
+        Rgba {
+            r: ((n >> 16) & 0xff) as f32 / 255.0,
+            g: ((n >> 8) & 0xff) as f32 / 255.0,
+            b: (n & 0xff) as f32 / 255.0,
+            a: 1.0,
+        }
+    };
+    Some(rgba.into())
+}
+
+impl AppTokens {
+    /// Reads the `"wisp"` object of one theme; each missing or malformed
+    /// entry takes its default.
+    fn from_value(wisp: Option<&serde_json::Value>, dark: bool) -> Self {
+        let tokens: Vec<Hsla> = APP_TOKENS
+            .iter()
+            .map(|(key, d, l)| {
+                let fallback = parse_hex(if dark { d } else { l }).expect("default is valid hex");
+                wisp.and_then(|w| w.get(key))
+                    .and_then(|v| v.as_str())
+                    .and_then(parse_hex)
+                    .unwrap_or(fallback)
+            })
+            .collect();
+        Self {
+            method: tokens[0..7].try_into().expect("seven methods"),
+            chip: tokens[7..12].try_into().expect("five chips"),
+            filled_in: tokens[12],
+            unsaved: tokens[13],
+        }
+    }
+
+    pub fn method(&self, m: MethodToken) -> Hsla {
+        self.method[m as usize]
+    }
+
+    pub fn chip(&self, c: ChipToken) -> Hsla {
+        self.chip[c as usize]
+    }
+}
+
+/// The app tokens of both themes, held as a global.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AppTokenSet {
+    pub light: AppTokens,
+    pub dark: AppTokens,
+}
+
+impl Global for AppTokenSet {}
+
+impl AppTokenSet {
+    /// Reads both themes' app tokens out of a theme-set document. A document
+    /// that does not parse, or lacks the objects, gives the defaults.
+    fn from_json(json: &str) -> Self {
+        let doc: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+        let wisp = |mode: &str| {
+            doc.get("themes")
+                .and_then(|t| t.as_array())
+                .and_then(|t| t.iter().find(|t| t["mode"] == mode))
+                .and_then(|t| t.get("wisp"))
+        };
+        Self {
+            light: AppTokens::from_value(wisp("light"), false),
+            dark: AppTokens::from_value(wisp("dark"), true),
+        }
+    }
+
+    /// The tokens for the theme in force.
+    pub fn current(cx: &App) -> AppTokens {
+        let set = cx
+            .try_global::<Self>()
+            .copied()
+            .unwrap_or_else(|| Self::from_json(""));
+        if Theme::global(cx).mode.is_dark() {
+            set.dark
+        } else {
+            set.light
+        }
+    }
+}
+
 /// Parses a theme set and returns its `(light, dark)` configs.
 fn parse_themes(json: &str) -> Result<(Rc<ThemeConfig>, Rc<ThemeConfig>), String> {
     let set: ThemeSet = serde_json::from_str(json).map_err(|e| e.to_string())?;
@@ -38,6 +188,7 @@ fn parse_themes(json: &str) -> Result<(Rc<ThemeConfig>, Rc<ThemeConfig>), String
 /// Installs Wisp's themes as the light and dark themes. On a parse failure
 /// logs and leaves the library defaults in place.
 fn install(json: &str, cx: &mut App) {
+    cx.set_global(AppTokenSet::from_json(json));
     match parse_themes(json) {
         Ok((light, dark)) => {
             if cx.has_global::<Theme>() {
@@ -366,7 +517,9 @@ mod tests {
             let editor = hex(t["highlight"]["editor.background"].as_str().unwrap());
             for (k, v) in t["highlight"]["syntax"].as_object().unwrap() {
                 if let Some(col) = v["color"].as_str() {
-                    at_least(&t, &format!("syntax {k}"), hex(col), editor, 4.5);
+                    for (n, bg) in [("editor", editor), ("page", page), ("panel", panel)] {
+                        at_least(&t, &format!("syntax {k}/{n}"), hex(col), bg, 4.5);
+                    }
                 }
             }
         }
@@ -426,7 +579,103 @@ mod tests {
                 println!("{mode} {n}: {d:.1}");
                 assert!(d >= min, "{mode} {n}: dE {d:.1} < {min}");
             }
+            assert_pairwise_distinct(mode);
         }
+    }
+
+    /// The tokens of one mode as parsed from the shipped JSON.
+    fn app_tokens(mode: &str) -> AppTokens {
+        let set = AppTokenSet::from_json(THEME_JSON);
+        if mode == "dark" { set.dark } else { set.light }
+    }
+
+    /// Every method colour differs from every other, and so does every chip.
+    fn assert_pairwise_distinct(mode: &str) {
+        let tokens = app_tokens(mode);
+        for (what, group) in [("method", &tokens.method[..]), ("chip", &tokens.chip[..])] {
+            for (i, a) in group.iter().enumerate() {
+                for (j, b) in group.iter().enumerate().skip(i + 1) {
+                    let d = delta_e((*a).into(), (*b).into());
+                    assert!(d >= 20.0, "{mode} {what} {i} vs {j}: dE {d:.1} < 20");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn chip_and_method_colours_are_distinguishable() {
+        assert_pairwise_distinct("light");
+        assert_pairwise_distinct("dark");
+    }
+
+    #[test]
+    fn app_tokens_meet_contrast() {
+        for mode in ["light", "dark"] {
+            let t = theme(mode);
+            let tokens = app_tokens(mode);
+            let editor = hex(t["highlight"]["editor.background"].as_str().unwrap());
+            let bgs = [
+                ("page", color(&t, "background")),
+                ("panel", color(&t, "sidebar.background")),
+                ("editor", editor),
+            ];
+            let all = tokens
+                .method
+                .iter()
+                .chain(tokens.chip.iter())
+                .chain([&tokens.filled_in, &tokens.unsaved]);
+            for (i, tok) in all.enumerate() {
+                for (n, bg) in bgs {
+                    at_least(&t, &format!("token {i}/{n}"), (*tok).into(), bg, 4.5);
+                }
+            }
+            for (n, bg) in bgs {
+                at_least(&t, &format!("accent ring/{n}"), color(&t, "ring"), bg, 3.0);
+                at_least(
+                    &t,
+                    &format!("accent/{n}"),
+                    color(&t, "primary.background"),
+                    bg,
+                    3.0,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shipped_app_tokens_equal_the_defaults() {
+        let dark = AppTokens::from_value(None, true);
+        let light = AppTokens::from_value(None, false);
+        assert_eq!(app_tokens("dark"), dark);
+        assert_eq!(app_tokens("light"), light);
+    }
+
+    #[test]
+    fn bad_app_tokens_fall_back_to_defaults() {
+        let defaults = AppTokenSet::from_json("");
+        // Not JSON, no themes, no "wisp" object.
+        assert_eq!(AppTokenSet::from_json("{ broken"), defaults);
+        assert_eq!(AppTokenSet::from_json(r#"{"themes": []}"#), defaults);
+        assert_eq!(
+            AppTokenSet::from_json(r#"{"themes":[{"mode":"dark"},{"mode":"light","wisp":5}]}"#),
+            defaults
+        );
+        // One bad entry falls back; its neighbour is kept.
+        let json = r##"{"themes":[{"mode":"dark","wisp":{"method.get":"nope","method.post":"#010203","chip.secret":7}}]}"##;
+        let set = AppTokenSet::from_json(json);
+        assert_eq!(
+            set.dark.method(MethodToken::Get),
+            defaults.dark.method(MethodToken::Get)
+        );
+        assert_eq!(
+            set.dark.chip(ChipToken::Secret),
+            defaults.dark.chip(ChipToken::Secret)
+        );
+        assert_ne!(
+            set.dark.method(MethodToken::Post),
+            defaults.dark.method(MethodToken::Post)
+        );
+        assert_eq!(set.light, defaults.light);
     }
 
     #[test]
