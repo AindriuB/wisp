@@ -56,7 +56,8 @@ pub const RADIUS: [Pixels; 5] = [RADIUS_1, RADIUS_2, RADIUS_3, RADIUS_4, RADIUS_
 pub const BUTTON_HEIGHT: Pixels = px(32.0);
 /// Height of a `Small` button.
 pub const BUTTON_HEIGHT_SMALL: Pixels = px(26.0);
-/// Width of the keyboard focus ring.
+/// Nominal focus-ring width. Not used by the button helpers: a button ring is
+/// gpui-component's own `focus_style`, at the library width.
 pub const FOCUS_RING_WIDTH: Pixels = px(2.0);
 
 /// Button size: `Regular` is 32 px high, `Small` 26 px.

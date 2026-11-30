@@ -107,6 +107,8 @@ impl AppTokens {
         let tokens: Vec<Hsla> = APP_TOKENS
             .iter()
             .map(|(key, d, l)| {
+                // APP_TOKENS literals are valid hex, checked by the test
+                // `shipped_app_tokens_equal_the_defaults`.
                 let fallback = parse_hex(if dark { d } else { l }).expect("default is valid hex");
                 wisp.and_then(|w| w.get(key))
                     .and_then(|v| v.as_str())
@@ -114,6 +116,8 @@ impl AppTokens {
                     .unwrap_or(fallback)
             })
             .collect();
+        // APP_TOKENS has 14 entries: 7 methods, 5 chips, then two singles, so
+        // both slices have exactly the length the arrays need.
         Self {
             method: tokens[0..7].try_into().expect("seven methods"),
             chip: tokens[7..12].try_into().expect("five chips"),
