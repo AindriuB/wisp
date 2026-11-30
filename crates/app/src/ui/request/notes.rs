@@ -2,7 +2,6 @@
 
 use gpui::{AnyElement, IntoElement, ParentElement, Styled, div};
 use gpui_component::ActiveTheme as _;
-use gpui_component::text::TextView;
 
 use crate::ui::style::SPACE_3;
 
@@ -18,42 +17,24 @@ pub fn notes_text(description: &str) -> &str {
     }
 }
 
-/// `text` as markdown source that renders as exactly `text`: every ASCII
-/// punctuation character is backslash-escaped (CommonMark allows it) and
-/// each line break is a hard break, so no heading, emphasis, link or image
-/// can form.
-pub fn verbatim_markdown(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() * 2);
-    let mut lines = text.lines().peekable();
-    while let Some(line) = lines.next() {
-        for c in line.chars() {
-            if c.is_ascii_punctuation() {
-                out.push('\\');
-            }
-            out.push(c);
-        }
-        if lines.peek().is_some() {
-            out.push_str("\\\n");
-        }
-    }
-    out
+/// The lines of `text`, each shown as its own element; nothing is parsed,
+/// so no markup or link can form.
+pub fn note_lines(text: &str) -> Vec<&str> {
+    text.lines().collect()
 }
 
-/// Wrapped, selectable, read-only text.
+/// Wrapped, read-only plain text. Links never open: nothing is parsed.
 pub fn render(description: &str, cx: &gpui::App) -> AnyElement {
     let empty = description.trim().is_empty();
-    let text = verbatim_markdown(notes_text(description));
-    let mut body = div().p(SPACE_3).w_full();
+    let mut body = div().p(SPACE_3).w_full().flex().flex_col();
     if empty {
         body = body.text_color(cx.theme().muted_foreground);
     }
-    body.child(
-        TextView::markdown("request-notes", text)
-            .selectable(true)
-            // Never open a link from a description.
-            .on_link_click(|_, _, _, _| {}),
-    )
-    .into_any_element()
+    for line in note_lines(notes_text(description)) {
+        // An empty line keeps its height as a blank row.
+        body = body.child(div().w_full().min_h(gpui::px(16.0)).child(line.to_string()));
+    }
+    body.into_any_element()
 }
 
 #[cfg(test)]
@@ -67,14 +48,13 @@ mod tests {
     }
 
     #[test]
-    fn render_input_escapes_markdown() {
+    fn lines_are_kept_verbatim() {
+        assert_eq!(note_lines("a_b *x*\n# Setup"), vec!["a_b *x*", "# Setup"]);
         assert_eq!(
-            verbatim_markdown("a_b *x*\n# Setup"),
-            "a\\_b \\*x\\*\\\n\\# Setup"
+            note_lines("[d](file:///x)\n\\"),
+            vec!["[d](file:///x)", "\\"]
         );
-        let link = verbatim_markdown("[d](file:///x) ![i](https://h/p.png)");
-        assert!(link.starts_with("\\[d\\]\\(file"));
-        assert!(link.contains("\\!\\[i\\]"));
+        assert_eq!(note_lines("Hello\n\n"), vec!["Hello", ""]);
     }
 
     #[test]
