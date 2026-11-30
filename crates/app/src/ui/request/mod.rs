@@ -218,7 +218,14 @@ mod tests {
         assert_eq!(
             names,
             [
-                "Params", "Path", "Headers", "Body", "Auth", "Variables", "Checks", "Settings",
+                "Params",
+                "Path",
+                "Headers",
+                "Body",
+                "Auth",
+                "Variables",
+                "Checks",
+                "Settings",
                 "Notes"
             ]
         );
