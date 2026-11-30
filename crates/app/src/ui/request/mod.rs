@@ -15,6 +15,7 @@ use gpui::{
     AppContext as _, Context, Entity, IntoElement, ParentElement, Render, Styled, Subscription,
     Window, div,
 };
+use gpui_component::input::TextareaState;
 use gpui_component::tab::{Tab, TabBar};
 use wisp_core::request::{KeyValue, Request};
 
@@ -96,6 +97,8 @@ pub struct RequestPane {
     assertions: Entity<AssertionsEditor>,
     /// Set when Notes is showing; holds the `request_tab` it was chosen over.
     notes_over: Option<RequestSubTab>,
+    /// Read-only view of the description for the Notes tab.
+    notes: Entity<TextareaState>,
     _sub: Subscription,
 }
 
@@ -117,6 +120,7 @@ impl RequestPane {
             settings: cx.new(|cx| SettingsEditor::new(w.clone(), t.clone(), window, cx)),
             assertions: cx.new(|cx| AssertionsEditor::new(w.clone(), t.clone(), window, cx)),
             notes_over: None,
+            notes: cx.new(|cx| TextareaState::new(window, cx)),
             _sub: cx.subscribe(&tab, |_, _, _, cx| cx.notify()),
             tab,
         }
@@ -130,7 +134,7 @@ impl RequestPane {
 }
 
 impl Render for RequestPane {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (active, dirty, draft) = {
             let t = self.tab.read(cx);
             (
@@ -177,7 +181,8 @@ impl Render for RequestPane {
             })
             .children(labels);
         let editor = if notes {
-            div().child(notes::render(&draft.description, cx))
+            notes::sync(&self.notes, &draft.description, window, cx);
+            div().child(notes::render(&self.notes))
         } else {
             match active {
                 RequestSubTab::Params => div().child(self.params.clone()),
