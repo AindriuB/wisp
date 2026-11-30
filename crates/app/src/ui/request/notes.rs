@@ -38,6 +38,7 @@ pub fn sync(state: &Entity<TextareaState>, description: &str, window: &mut Windo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::AppContext as _;
 
     #[test]
     fn empty_description_shows_the_empty_text() {
@@ -48,5 +49,25 @@ mod tests {
     #[test]
     fn description_is_shown_verbatim() {
         assert_eq!(notes_text("Run after login"), "Run after login");
+    }
+
+    fn shown(description: &str, cx: &mut gpui::TestAppContext) -> String {
+        cx.update(gpui_component::init);
+        let cx = cx.add_empty_window();
+        let state = cx.update(|window, cx| cx.new(|cx| TextareaState::new(window, cx)));
+        cx.update(|window, cx| sync(&state, description, window, cx));
+        cx.update(|_, cx| state.read(cx).value().to_string())
+    }
+
+    #[gpui::test]
+    fn sync_puts_the_description_into_the_input_verbatim(cx: &mut gpui::TestAppContext) {
+        let d = "  # Title\n\n    **bold** [link](https://a.test)\n\n\n";
+        assert_eq!(shown(d, cx), d);
+    }
+
+    #[gpui::test]
+    fn sync_shows_the_empty_text_for_an_empty_description(cx: &mut gpui::TestAppContext) {
+        assert_eq!(shown("", cx), "No notes for this request");
+        assert_eq!(shown(" \n", cx), "No notes for this request");
     }
 }
