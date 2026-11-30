@@ -1379,6 +1379,8 @@ fn set_view(t: &mut RequestTab, view: BodyView, cx: &mut Context<RequestTab>) {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn cell_width_covers_wide_and_emoji() {
         for c in [
@@ -1399,8 +1401,6 @@ mod tests {
         }
         assert!(WIDE.windows(2).all(|w| w[0].1 < w[1].0));
     }
-
-    use super::*;
 
     fn lines(v: &[&str]) -> Lines {
         let mut l = Lines::default();
