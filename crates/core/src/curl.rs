@@ -9,10 +9,32 @@ use crate::{Method, PreparedBody, PreparedPartValue, PreparedRequest};
 const REDACTED: &str = "<redacted>";
 const SECRET: &str = "<secret>";
 
+/// Same set as resolve's encoder: everything but RFC 3986 unreserved characters.
+const ENCODE: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
+fn encode(s: &str) -> String {
+    percent_encoding::utf8_percent_encode(s, ENCODE).to_string()
+}
+
 /// Renders `req` as one curl command. With `reveal == false`, every value in `secrets`
 /// becomes `<secret>` and credential-bearing fields become `<redacted>`.
 pub fn to_curl(req: &PreparedRequest, secrets: &[&str], reveal: bool) -> String {
-    let mut sorted: Vec<&str> = secrets.iter().copied().filter(|s| !s.is_empty()).collect();
+    // Resolve percent-encodes path, query and form values, so mask those forms too.
+    let mut owned: Vec<String> = Vec::new();
+    for s in secrets.iter().filter(|s| !s.is_empty()) {
+        let enc = encode(s);
+        let form = enc.replace("%20", "+");
+        for v in [s.to_string(), enc, form] {
+            if !owned.contains(&v) {
+                owned.push(v);
+            }
+        }
+    }
+    let mut sorted: Vec<&str> = owned.iter().map(String::as_str).collect();
     sorted.sort_by_key(|s| std::cmp::Reverse(s.len()));
     let mask = |text: &str| -> String {
         if reveal {
@@ -567,5 +589,19 @@ mod tests {
     #[test]
     fn masking_is_utf8_safe() {
         assert_eq!(mask_secrets("héllo wörld", &["wörld"]), "héllo <secret>");
+    }
+
+    #[test]
+    fn masks_percent_and_form_encoded_secrets() {
+        const S: &str = "p@ss word";
+        let mut r = base();
+        r.method = Method::Post;
+        r.url = "https://example.com/p%40ss%20word/x?q=p%40ss%20word".into();
+        r.body = PreparedBody::Bytes(b"f=p%40ss+word&g=p%40ss%20word".to_vec());
+        let out = to_curl(&r, &[S], false);
+        for leak in ["p%40ss", "p@ss", "word"] {
+            assert!(!out.contains(leak), "{leak}: {out}");
+        }
+        assert_eq!(out.matches("<secret>").count(), 4, "{out}");
     }
 }
