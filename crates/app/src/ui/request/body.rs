@@ -552,6 +552,9 @@ impl BodyEditor {
 
     /// Formats a JSON body as the Format button does; any other body is left alone.
     pub fn format(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.kind != BodyKind::Json {
+            return;
+        }
         if let Ok(pretty) = pretty_json(self.stash.text.content.as_bytes()) {
             self.editor
                 .update(cx, |e, cx| e.set_value(pretty.clone(), window, cx));
@@ -991,5 +994,22 @@ mod tests {
         assert!(v.contains('\n'), "{v}");
         let body = fx.tab.read_with(cx, |t, _| t.draft.body.clone());
         assert!(matches!(body, Body::GraphQl(g) if g.variables == v));
+    }
+
+    #[gpui::test]
+    fn format_formats_json_only(cx: &mut gpui::TestAppContext) {
+        let fx = fixture(cx);
+        for (label, formats) in [("Text", false), ("Form", false), ("JSON", true)] {
+            fx.win
+                .update(cx, |be, window, cx| {
+                    let sel = be.kind_select.clone();
+                    be.on_kind(&sel, &SelectEvent::Confirm(Some(label)), window, cx);
+                    be.stash.text.content = "{\"a\":1}".into();
+                    be.format(window, cx);
+                    assert_eq!(be.stash.text.content.contains('\n'), formats, "{label}");
+                })
+                .unwrap();
+            cx.run_until_parked();
+        }
     }
 }

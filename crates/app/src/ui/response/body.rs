@@ -129,8 +129,55 @@ fn jump_step(
     }
 }
 
+/// Display lines of a body. A line longer than `MAX_LINE` is stored as several
+/// chunks; every chunk after the first is a continuation of the previous one.
+#[derive(Clone, Debug, Default)]
+pub struct Lines {
+    text: Vec<SharedString>,
+    cont: Vec<bool>,
+    num: Vec<usize>,
+    /// The last chunk came from a line that has not ended yet.
+    open: bool,
+}
+
+impl Lines {
+    fn len(&self) -> usize {
+        self.text.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    fn get(&self, i: usize) -> Option<&SharedString> {
+        self.text.get(i)
+    }
+
+    /// Whether chunk `i` continues the previous one rather than starting a source line.
+    fn is_cont(&self, i: usize) -> bool {
+        self.cont.get(i).copied().unwrap_or(false)
+    }
+
+    fn push_chunk(&mut self, chunk: &str, cont: bool) {
+        let n = self.source_count() + usize::from(!cont);
+        self.text.push(chunk.to_string().into());
+        self.cont.push(cont);
+        self.num.push(n);
+    }
+
+    /// The source line number of chunk `i`, 1-based.
+    fn number(&self, i: usize) -> usize {
+        self.num.get(i).copied().unwrap_or(0)
+    }
+
+    /// How many source lines there are.
+    fn source_count(&self) -> usize {
+        self.num.last().copied().unwrap_or(0)
+    }
+}
+
 /// Appends `text` to `lines`, carrying an unterminated tail in `partial`.
-pub fn push_text(lines: &mut Vec<SharedString>, partial: &mut String, text: &str) {
+pub fn push_text(lines: &mut Lines, partial: &mut String, text: &str) {
     partial.push_str(text);
     while let Some(i) = partial.find('\n') {
         push_line(lines, partial[..i].trim_end_matches('\r'));
@@ -138,18 +185,27 @@ pub fn push_text(lines: &mut Vec<SharedString>, partial: &mut String, text: &str
     }
     while partial.len() > MAX_LINE {
         let cut = chunk_end(partial);
-        lines.push(partial[..cut].to_string().into());
+        let cont = lines.open;
+        lines.push_chunk(&partial[..cut], cont);
+        lines.open = true;
         partial.drain(..cut);
     }
 }
 
-fn push_line(lines: &mut Vec<SharedString>, mut line: &str) {
+/// Appends the end of a line; it continues the open line when there is one.
+fn push_line(lines: &mut Lines, mut line: &str) {
+    let mut cont = lines.open;
+    lines.open = false;
     while line.len() > MAX_LINE {
         let cut = chunk_end(line);
-        lines.push(line[..cut].to_string().into());
+        lines.push_chunk(&line[..cut], cont);
+        cont = true;
         line = &line[cut..];
     }
-    lines.push(line.to_string().into());
+    if cont && line.is_empty() {
+        return;
+    }
+    lines.push_chunk(line, cont);
 }
 
 fn chunk_end(s: &str) -> usize {
@@ -160,8 +216,8 @@ fn chunk_end(s: &str) -> usize {
     cut
 }
 
-fn split_lines(text: &str) -> Vec<SharedString> {
-    let mut lines = Vec::new();
+fn split_lines(text: &str) -> Lines {
+    let mut lines = Lines::default();
     let mut partial = String::new();
     push_text(&mut lines, &mut partial, text);
     if !partial.is_empty() {
@@ -179,46 +235,53 @@ fn colour_allowed(kind: Option<ContentKind>, len: u64, limit: u64, cap: u64) -> 
     kind.and_then(for_kind).is_some() && len <= limit && len <= cap
 }
 
-/// Splits spans over the text (the lines joined by `\n`) into per-line spans.
-fn per_line_spans(lines: &[SharedString], spans: &[(Range<usize>, TokenKind)]) -> LineSpans {
+/// Splits spans over the text (the lines joined as `join_lines` does) into per-line spans.
+fn per_line_spans(lines: &Lines, spans: &[(Range<usize>, TokenKind)]) -> LineSpans {
     let mut starts = Vec::with_capacity(lines.len());
     let mut at = 0;
-    for l in lines {
+    for (i, l) in lines.text.iter().enumerate() {
+        if i > 0 && !lines.is_cont(i) {
+            at += 1;
+        }
         starts.push(at);
-        at += l.len() + 1;
+        at += l.len();
     }
     let mut out: LineSpans = vec![Vec::new(); lines.len()];
     for (r, kind) in spans {
         let mut start = r.start;
         let mut li = starts.partition_point(|&x| x <= start).saturating_sub(1);
         while start < r.end && li < lines.len() {
-            let line_end = starts[li] + lines[li].len();
+            let line_end = starts[li] + lines.text[li].len();
             let end = r.end.min(line_end);
             if end > start {
                 out[li].push((start - starts[li]..end - starts[li], *kind));
             }
-            start = line_end + 1;
             li += 1;
+            start = starts.get(li).copied().unwrap_or(usize::MAX);
         }
     }
     out
 }
 
-fn colour_with(lang: &dyn Language, lines: &[SharedString]) -> LineSpans {
+fn colour_with(lang: &dyn Language, lines: &Lines) -> LineSpans {
     let text = join_lines(lines);
     per_line_spans(lines, &lang.spans(&text))
 }
 
-fn colour_lines(kind: Option<ContentKind>, lines: &[SharedString]) -> Option<LineSpans> {
+fn colour_lines(kind: Option<ContentKind>, lines: &Lines) -> Option<LineSpans> {
     Some(colour_with(for_kind(kind?)?, lines))
 }
 
-fn join_lines(lines: &[SharedString]) -> String {
-    lines
-        .iter()
-        .map(|l| l.as_ref())
-        .collect::<Vec<&str>>()
-        .join("\n")
+/// The lines as source text: a newline before each source line, none before a continuation.
+fn join_lines(lines: &Lines) -> String {
+    let mut out = String::with_capacity(lines.text.iter().map(|l| l.len() + 1).sum());
+    for (i, l) in lines.text.iter().enumerate() {
+        if i > 0 && !lines.is_cont(i) {
+            out.push('\n');
+        }
+        out.push_str(l);
+    }
+    out
 }
 
 /// One colouring pass at a time per view; a result for an older pass is dropped.
@@ -313,10 +376,10 @@ fn row_count(line: &str, cols: usize) -> usize {
     rows
 }
 
-/// What the gutter shows on display row `row` of logical line `index`:
-/// the 1-based number on the first row only.
-fn gutter_label(index: usize, row: usize) -> Option<usize> {
-    (row == 0).then_some(index + 1)
+/// What the gutter shows on display row `row` of source line `number`:
+/// the number on the first row only.
+fn gutter_label(number: usize, row: usize) -> Option<usize> {
+    (row == 0).then_some(number)
 }
 
 /// Columns that fit a text area `text_width` wide.
@@ -348,13 +411,13 @@ fn chunk_runs(
 enum Pretty {
     Idle,
     Working,
-    Ready(Vec<SharedString>),
+    Ready(Lines),
     Failed(String),
 }
 
 #[derive(Default)]
 struct Raw {
-    lines: Vec<SharedString>,
+    lines: Lines,
     partial: String,
     decoder: Utf8Decoder,
     next_page: u64,
@@ -485,9 +548,18 @@ impl BodyPane {
         } else {
             if self.raw.lines.is_empty() && self.raw.partial.is_empty() {
                 self.load_more(cx);
+            } else if self.colour_on(handle, cx) {
+                // Colouring needs the whole body, so load it without waiting for a scroll.
+                self.load_more(cx);
             }
             self.maybe_colour_raw(handle, cx);
         }
+    }
+
+    /// Whether this body is coloured: it has a tokenizer and is within the cap and limit.
+    fn colour_on(&self, handle: BodyHandle, cx: &Context<Self>) -> bool {
+        let limit = self.workspace.read(cx).settings.pretty_limit;
+        colour_allowed(self.kind, handle.len, limit, RAW_DISPLAY_CAP)
     }
 
     /// Colours the raw lines once they are all loaded, within the cap and limit.
@@ -495,8 +567,7 @@ impl BodyPane {
         if !self.raw.done || self.raw.capped || self.raw_colour.started {
             return;
         }
-        let limit = self.workspace.read(cx).settings.pretty_limit;
-        if !colour_allowed(self.kind, handle.len, limit, RAW_DISPLAY_CAP) {
+        if !self.colour_on(handle, cx) {
             return;
         }
         let Some(lang) = self.kind.and_then(for_kind) else {
@@ -504,7 +575,7 @@ impl BodyPane {
         };
         let pass = self.raw_colour.begin();
         let lines = self.raw.lines.clone();
-        let total: usize = lines.iter().map(|l| l.len() + 1).sum();
+        let total: usize = lines.text.iter().map(|l| l.len() + 1).sum();
         if total <= SYNC_COLOUR_LIMIT {
             let spans = colour_with(lang, &lines);
             self.raw_colour.accept(pass, Some(spans));
@@ -549,6 +620,7 @@ impl BodyPane {
         self.pretty = Pretty::Working;
         let pass = self.pretty_colour.begin();
         let kind = self.kind;
+        let limit = self.workspace.read(cx).settings.pretty_limit;
         let store = self.store(cx);
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -566,7 +638,13 @@ impl BodyPane {
                     pretty_json(&bytes)
                         .map(|s| {
                             let lines = split_lines(&s);
-                            let spans = colour_lines(kind, &lines);
+                            // The pretty text is coloured only within the cap and limit too.
+                            let len = handle.len.max(s.len() as u64);
+                            let spans = if colour_allowed(kind, len, limit, RAW_DISPLAY_CAP) {
+                                colour_lines(kind, &lines)
+                            } else {
+                                None
+                            };
                             (lines, spans)
                         })
                         .map_err(|e| format!("{} (at byte {})", e.message, e.offset))
@@ -755,21 +833,22 @@ impl BodyPane {
     }
 
     /// The text of item `i` of the view on screen, with its line number when it is a body line.
-    fn item(&self, pretty: bool, i: usize) -> (Option<SharedString>, &[LineSpan], bool) {
+    fn item(&self, pretty: bool, i: usize) -> (Option<SharedString>, &[LineSpan], Option<usize>) {
         if pretty {
             if let Pretty::Ready(lines) = &self.pretty {
                 return (
                     lines.get(i).cloned(),
                     self.pretty_colour.line(i),
-                    i < lines.len(),
+                    (i < lines.len() && !lines.is_cont(i)).then(|| lines.number(i)),
                 );
             }
-            return (None, &[], false);
+            return (None, &[], None);
         }
+        let lines = &self.raw.lines;
         (
             self.raw_item(i),
             self.raw_colour.line(i),
-            i < self.raw.lines.len(),
+            (i < lines.len() && !lines.is_cont(i)).then(|| lines.number(i)),
         )
     }
 
@@ -788,10 +867,10 @@ impl BodyPane {
                 MONO_SIZE,
             )
             .unwrap_or(px(8.));
-        let numbered = if id == "pretty-lines" {
-            count
-        } else {
-            self.raw.lines.len()
+        let numbered = match &self.pretty {
+            Pretty::Ready(l) if id == "pretty-lines" => l.source_count(),
+            _ if id == "pretty-lines" => count,
+            _ => self.raw.lines.source_count(),
         };
         let digits = numbered.max(1).to_string().len().max(2);
         let gutter = ch * digits as f32 + SPACE_2;
@@ -837,7 +916,9 @@ impl BodyPane {
             let pretty = this.showing_pretty(cx);
             range
                 .map(|i| {
-                    let (text, spans, numbered) = this.item(pretty, i);
+                    let (text, spans, number) = this.item(pretty, i);
+                    // A continuation chunk has no number; a note row is dimmed.
+                    let is_note = i >= this.item_chunks(pretty);
                     let text = text.unwrap_or_default();
                     let chunks = wrap_ranges(&text, cols);
                     let rows = chunks.len();
@@ -857,12 +938,9 @@ impl BodyPane {
                             row.child(StyledText::new(piece).with_highlights(runs))
                         }
                     });
-                    let label = if numbered {
-                        gutter_label(i, 0).map(|n| n.to_string())
-                    } else {
-                        None
-                    };
-                    let is_note = !numbered;
+                    let label = number
+                        .and_then(|n| gutter_label(n, 0))
+                        .map(|n| n.to_string());
                     div()
                         .flex()
                         .h(px(LINE_HEIGHT * rows as f32))
@@ -916,16 +994,38 @@ impl BodyPane {
             .into_any_element()
     }
 
-    /// The text on screen, joined by newlines; a capped raw view copies what is shown.
-    pub fn displayed_text(&self, cx: &Context<Self>) -> String {
-        match &self.pretty {
-            Pretty::Ready(lines) if self.showing_pretty(cx) => join_lines(lines),
-            _ => join_lines(&self.raw.lines),
+    /// Copies the body as shown: the Pretty text when that is on screen, else the
+    /// body's own bytes read from the store up to the display cap.
+    pub fn copy_displayed(&self, cx: &mut Context<Self>) {
+        if let Pretty::Ready(lines) = &self.pretty
+            && self.showing_pretty(cx)
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(join_lines(lines)));
+            return;
         }
+        let Some(handle) = self.body else { return };
+        if self.kind == Some(ContentKind::Binary) {
+            return;
+        }
+        let store = self.store(cx);
+        cx.spawn(async move |_, cx| {
+            let text = cx
+                .background_executor()
+                .spawn(async move { read_text(&store, &handle, RAW_DISPLAY_CAP) })
+                .await;
+            if let Some(text) = text {
+                let _ = cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(text)));
+            }
+        })
+        .detach();
     }
 
-    pub fn copy_displayed(&self, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem::new_string(self.displayed_text(cx)));
+    /// How many chunks of body text the view on screen holds; items past it are notes.
+    fn item_chunks(&self, pretty: bool) -> usize {
+        match &self.pretty {
+            Pretty::Ready(l) if pretty => l.len(),
+            _ => self.raw.lines.len(),
+        }
     }
 
     fn raw_item(&self, i: usize) -> Option<SharedString> {
@@ -948,6 +1048,23 @@ trait NoteStyle: Styled + Sized {
     }
 }
 impl NoteStyle for gpui::Div {}
+
+/// The body's text, at most `cap` bytes of it, or `None` when a page cannot be read.
+fn read_text(store: &BodyStore, handle: &BodyHandle, cap: u64) -> Option<String> {
+    let mut decoder = Utf8Decoder::default();
+    let mut text = String::new();
+    let mut index = 0;
+    while let Some(p) = page(handle.len, index) {
+        if p.offset >= cap {
+            break;
+        }
+        let bytes = store.read(handle, p.offset, p.len).ok()?;
+        text.push_str(&decoder.push(&bytes));
+        index += 1;
+    }
+    text.push_str(&decoder.finish());
+    Some(text)
+}
 
 fn write_body(
     store: &BodyStore,
@@ -1126,10 +1243,12 @@ fn set_view(t: &mut RequestTab, view: BodyView, cx: &mut Context<RequestTab>) {
 mod tests {
     use super::*;
 
-    fn lines(v: &[&str]) -> Vec<SharedString> {
-        v.iter()
-            .map(|s| SharedString::from(s.to_string()))
-            .collect()
+    fn lines(v: &[&str]) -> Lines {
+        let mut l = Lines::default();
+        for s in v {
+            push_line(&mut l, s);
+        }
+        l
     }
 
     #[test]
@@ -1151,7 +1270,7 @@ mod tests {
         let rows = wrap_ranges(&line, 10);
         assert_eq!(rows, vec![0..10, 10..20, 20..25]);
         assert_eq!(row_count(&line, 10), 3);
-        let labels: Vec<_> = (0..rows.len()).map(|r| gutter_label(4, r)).collect();
+        let labels: Vec<_> = (0..rows.len()).map(|r| gutter_label(5, r)).collect();
         assert_eq!(labels, vec![Some(5), None, None]);
         assert_eq!(wrap_ranges("", 10), vec![0..0]);
         assert_eq!(row_count("", 10), 1);
@@ -1214,7 +1333,7 @@ mod tests {
         assert!(
             per[0]
                 .iter()
-                .any(|(r, k)| *k == TokenKind::String && r.end == l[0].len())
+                .any(|(r, k)| *k == TokenKind::String && r.end == l.text[0].len())
         );
         assert!(
             per[1]
@@ -1293,11 +1412,11 @@ mod tests {
 
     #[test]
     fn lines_split_across_pushes() {
-        let mut lines = Vec::new();
+        let mut lines = Lines::default();
         let mut partial = String::new();
         push_text(&mut lines, &mut partial, "a\r\nb");
         push_text(&mut lines, &mut partial, "c\n\nd");
-        let got: Vec<&str> = lines.iter().map(|l| l.as_ref()).collect();
+        let got: Vec<&str> = lines.text.iter().map(|l| l.as_ref()).collect();
         assert_eq!(got, ["a", "bc", ""]);
         assert_eq!(partial, "d");
     }
@@ -1307,8 +1426,46 @@ mod tests {
         let text = "é".repeat(MAX_LINE);
         let lines = split_lines(&text);
         assert!(lines.len() >= 2);
-        assert!(lines.iter().all(|l| l.len() <= MAX_LINE));
-        assert_eq!(lines.concat(), text);
+        assert!(lines.text.iter().all(|l| l.len() <= MAX_LINE));
+        assert_eq!(lines.text.concat(), text);
+    }
+
+    #[test]
+    fn continuation_chunks_are_not_numbered_and_join_without_a_separator() {
+        let long = "x".repeat(MAX_LINE * 2 + 5);
+        let text = format!("a\n{long}\nb");
+        let lines = split_lines(&text);
+        assert_eq!(lines.len(), 5);
+        let numbers: Vec<_> = (0..lines.len())
+            .map(|i| (!lines.is_cont(i)).then(|| lines.number(i)))
+            .collect();
+        assert_eq!(numbers, vec![Some(1), Some(2), None, None, Some(3)]);
+        assert_eq!(lines.source_count(), 3);
+        assert_eq!(join_lines(&lines), text);
+    }
+
+    #[test]
+    fn a_line_split_across_pushes_stays_one_source_line() {
+        let long = "y".repeat(MAX_LINE * 3);
+        let mut lines = Lines::default();
+        let mut partial = String::new();
+        push_text(&mut lines, &mut partial, &long[..MAX_LINE * 2 + 10]);
+        push_text(
+            &mut lines,
+            &mut partial,
+            &format!("{}\nz\n", &long[MAX_LINE * 2 + 10..]),
+        );
+        assert_eq!(lines.source_count(), 2);
+        assert_eq!(join_lines(&lines), format!("{long}\nz"));
+    }
+
+    #[test]
+    fn spans_cross_continuation_chunks() {
+        let text = format!("{{\"a\": \"{}\"}}", "x".repeat(MAX_LINE + 50));
+        let l = split_lines(&text);
+        let per = colour_lines(Some(ContentKind::Json), &l).unwrap();
+        assert!(per[1].iter().any(|(_, k)| *k == TokenKind::String));
+        assert!(per[0].iter().any(|(_, k)| *k == TokenKind::String));
     }
 
     #[test]
@@ -1384,7 +1541,7 @@ mod tests {
 
     #[test]
     fn raw_view_prefetches_even_when_pretty_is_ready() {
-        let ready = Pretty::Ready(vec![]);
+        let ready = Pretty::Ready(Lines::default());
         // Raw on screen, Pretty already Ready, near the end: must prefetch.
         assert!(should_prefetch(
             true,
