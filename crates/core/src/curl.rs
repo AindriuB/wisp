@@ -250,6 +250,7 @@ fn mask_secrets(text: &str, secrets: &[&str]) -> String {
             out.push_str(SECRET);
             i += s.len();
         } else {
+            // i < text.len() and advances by whole secrets or chars: always a char boundary.
             let ch = text[i..].chars().next().expect("in bounds");
             out.push(ch);
             i += ch.len_utf8();
@@ -380,7 +381,7 @@ mod tests {
     }
 
     #[test]
-    fn utf8_body_and_timeout() {
+    fn utf8_body_is_kept_and_timeout_is_rendered() {
         let mut r = base();
         r.method = Method::Put;
         r.body = PreparedBody::Bytes(b"{\"a\":1}".to_vec());
@@ -401,7 +402,7 @@ mod tests {
     }
 
     #[test]
-    fn file_body() {
+    fn file_body_renders_as_data_binary_at_path() {
         let mut r = base();
         r.method = Method::Post;
         r.body = PreparedBody::File(PathBuf::from("/tmp/a b.bin"));
@@ -440,7 +441,7 @@ mod tests {
     }
 
     #[test]
-    fn multipart_parts() {
+    fn multipart_parts_render_as_form_flags() {
         let mut r = base();
         r.method = Method::Post;
         r.body = PreparedBody::Multipart(vec![
@@ -459,7 +460,7 @@ mod tests {
     }
 
     #[test]
-    fn digest_and_sigv4_reveal() {
+    fn digest_and_sigv4_reveal_their_secrets_when_asked() {
         let mut r = base();
         r.auth = Some(EngineAuth::Digest {
             username: "u".into(),
