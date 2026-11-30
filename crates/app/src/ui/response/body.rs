@@ -1014,7 +1014,7 @@ impl BodyPane {
                 .spawn(async move { read_text(&store, &handle, RAW_DISPLAY_CAP) })
                 .await;
             if let Some(text) = text {
-                let _ = cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(text)));
+                cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(text)));
             }
         })
         .detach();
