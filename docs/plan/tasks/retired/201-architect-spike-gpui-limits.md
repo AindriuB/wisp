@@ -40,3 +40,6 @@ how CI can capture one screenshot per design board (Q8).
 ## Out of scope
 - Building any feature; the decisions feed 204, 205, 209, 211 and 212.
 - Any dependency bump of gpui or gpui-component (its own task by convention).
+
+## Outcome
+Research only; nothing merged. The spike's findings are in the 0.6.0 spec under "Spike outcome (201)": Q1 is an in-crate JSON tokenizer behind `trait Language` (+16,528 B against +1,107,088 B for syntect), response bodies keep the virtual list with per-row heights, `AppMenuBar` serves Windows and Linux menus, token cards use `InlineToken` and a `Popover`, and CI screens come from a `WISP_SCENE` hook. The prototypes sit on the local branch `spike/201-gpui-limits`, which is never merged.

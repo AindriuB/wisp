@@ -20,7 +20,7 @@ than no plan.
 
 ### v0.6.0 (spec agreed 2026-11-21)
 
-Spec: `docs/plan/specs/2026-11-21-wisp-0-6-0.md` (lean-up and polish: visual language, body rendering and highlighting, resolved-URL preview, one Variables view, menu bar, first-run state). The user accepted all recommendations for Q1-Q9, including keeping the resolver's variable precedence. Next is `/plan`.
+Spec: `docs/plan/specs/2026-11-21-wisp-0-6-0.md` (lean-up and polish: visual language, body rendering and highlighting, resolved-URL preview, one Variables view, menu bar, first-run state). The user accepted all recommendations for Q1-Q9, including keeping the resolver's variable precedence. Tasks 200-214 are planned in six waves (`docs/plan/tasks/`). Wave 1 is 200 (design tokens and buttons), 201 (GPUI spike, done: outcome in the spec), 202 (core variable listing) and 203 (copy-as-curl core). Tasks 200, 202 and 203 are verified and in PRs awaiting merge; their records follow `/merged`.
 
 ### v0.5.0 (released 2026-11-21)
 
@@ -29,6 +29,16 @@ Spec: `docs/plan/specs/2026-11-19-wisp-0-5-0.md` (history evidence, TLS/private 
 Task 199 (JSON assertion numbers compare by value, so `1` equals `1.0`; strings against numbers stay type-strict) is recorded (PR #162). It resolves the numeric-equality residual on task 194 and amended the 0.3.0 spec at `:186` (user decision, 2026-11-20).
 
 **Workflow note:** `.claude/scripts/wt-new.sh` and `wt-list.sh` do not exist in this checkout, and the task files cite macOS `CARGO_TARGET_DIR` paths. Implementers used `git worktree add` and local target dirs; `/verify` on the Linux host cannot run `wisp-app` (no system fontconfig), so the full workspace suite runs only in CI.
+
+### Follow-ups from task 202 (core variable listing; not scheduled)
+- [P3] f-3cjh: `list_vars` lists a path-param entry the URL does not reference. With url `http://h/u/{id}` and path `[id="1", stale="{{x}}"]` it gives a row `x` with `used_at [PathParam("stale")]`, but resolve expands only path entries named by a `{param}` in the URL, so `x` is never sent (`crates/core/src/resolve/listing.rs:157`). Reachable through hand-edited or imported files.
+- [P3] f-jh7b: the unused-name pass does not apply the `Uses::note` filter. A layer var named `$uuid` (or `""`) becomes an unused row, against AC2 ("`$uuid`, `$timestamp` and other dynamic names are not rows"); `winner.sent` is None because `lookup_var` returns Dynamic (`listing.rs:236`).
+- [Note] f-xc4q: `collect_uses` (`listing.rs:151`) is a third field walk. `explain()` drops unset names and records nested uses at the top location, so it could not meet AC2/AC3. Keep the walk in step with `engine.rs` if resolve gains a field.
+
+### Follow-ups from task 203 (copy as curl, core; not scheduled)
+- [P3] f-pedt: a header with an empty value renders as `-H 'X-Empty: '`, which curl treats as a removal; an empty custom header needs `-H 'X-Empty;'`. For Accept or User-Agent it strips curl's default (`crates/core/src/curl.rs:76`). The fix changes the AC2 `-H` form, so it is the orchestrator's call.
+- [P3] f-6tx5: a multipart file path containing `;` (or `"`) renders as `-F 'f=@/tmp/a;b.txt'`; curl reads `;b.txt` as a part parameter. curl needs the name double-quoted inside the value (`f=@"/tmp/a;b.txt"`) (`curl.rs:135`). The fix changes the AC2 `-F` form.
+- [Note] 203 copies resolve's URL encoder instead of sharing it, so the two may drift. Keep them in step, or share one function when resolve is next touched.
 
 ### Follow-ups from the 0.5.0 hand test (macOS; not scheduled)
 

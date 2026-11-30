@@ -17,6 +17,10 @@ in the same commit.
 **Cost:** <what was hard, what was tried and abandoned, what not to retry.>
 -->
 
+## 2026-11-30 — GPUI limits spike for 0.6.0 (task 201)
+The 0.6.0 spike answered the open GPUI questions without merging code. Highlighting is an in-crate JSON tokenizer behind `trait Language` (+16,528 B, against +1,107,088 B for gpui-component's syntect); response bodies keep the virtual list with per-row heights for wrapping; `AppMenuBar` renders the Windows and Linux menu bar; token cards use `InlineToken` with a `Popover`; CI screens come from a `WISP_SCENE` hook. The figures and APIs are in the 0.6.0 spec under "Spike outcome (201)".
+**Cost:** The menus, token cards and the request-editor gutter wrap were checked from source only; no run on Windows, Linux or CI, and the CI screen cost is an estimate. `ActivateToken` has no default key binding, so 205 must bind one. The prototypes live on the local, unpushed `spike/201-gpui-limits`; do not merge it, and two of its commits only change `Cargo.toml` for measuring. Syntect cost 9.2% of the GUI, which is why it was not taken.
+
 ## 2026-11-21 — 0.5.0 size measured and release dry run (task 198)
 The 0.5.0 head (main 58d75d8, tasks 183-197 and 199) fits its budgets: Windows GUI 15,823,872 B, 76,128 B under the soft line and 176,128 B under the 16,000,000 B gate; `wisp-cli` is 3,667,424 B on macOS, 4,346,880 B on Windows and 6,483,064 B on Linux, all under 7,340,032 B. A `release.yml` dry run with `draft_release=true` produced the three archives with `wisp-cli` in each and a `SHA256SUMS` of exactly three files. Figures are in `scripts/measure/results/v0.5.0-wave-3-size.json`. Verified at a05e3bb: PASS, reviewer APPROVE.
 **Cost:** The first measure run (44926945513, on 3a52ac1) was redone on 58d75d8 after PR #165 merged while the draft dispatch waited for the user's approval; the bytes were identical because 197 was docs only. The Windows GUI has grown 207,872 B since 0.4.0, so the next feature wave has under 76 KB before the soft line and will need a cut. Archives are named 0.4.0 until the version bump, which is the user's (D-I).
