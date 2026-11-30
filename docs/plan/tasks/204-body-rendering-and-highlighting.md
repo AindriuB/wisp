@@ -2,7 +2,7 @@
 
 **Repo:** .
 **Round:** 0
-**Depends on:** 200, 201
+**Depends on:** 200
 **Owns:**
 - crates/app/src/pretty.rs
 - crates/app/src/pretty/** (new; the highlighter, declared from `pretty.rs`)
@@ -31,7 +31,7 @@ through a small internal language interface. The response header takes the
 - [ ] AC1 **Interface.** `pretty::syntax` defines `TokenKind` (at least property, string, number, boolean, null, punctuation, tag, attribute, attribute value, comment, doctype, plain) and a `Language` trait with `fn spans(&self, text: &str) -> Vec<(Range<usize>, TokenKind)>`. `for_kind(ContentKind) -> Option<&'static dyn Language>` picks JSON, XML or HTML. No loader, registry or public API beyond the crate (spec Feature 3).
 - [ ] AC2 **Tokenizers.** Spans are sorted, non-overlapping, on UTF-8 boundaries, and never panic on malformed, truncated or adversarial input (unterminated strings, `<` without `>`, 10,000 nested brackets). JSON covers every `TokenKind` it names; XML and HTML cover tags, attributes, values, comments and doctype. The highlighter reads text only (spec invariant).
 - [ ] AC3 **Bound.** Highlighting runs only within the response view's existing display cap and `pretty_limit`; past either, the body shows uncoloured. Spans are computed off the UI thread for bodies over 64 KiB, and a stale result never replaces a newer body.
-- [ ] AC4 **Response body.** JSON shows one pretty-printed line per row with a right-aligned line-number gutter; a long line wraps inside the panel; the view never scrolls horizontally at any window width; non-JSON text wraps the same way. The existing Pretty/Raw toggle, paging, keyboard jumps and Save keep working.
+- [ ] AC4 **Response body.** JSON shows one pretty-printed line per row with a right-aligned line-number gutter; a long line wraps inside the panel; the view never scrolls horizontally at any window width; non-JSON text wraps the same way. The view keeps `v_virtual_list`, with per-row heights computed from the monospace char width; a row's line number shows on its first display line only; the heights are recomputed when the width changes. The existing Pretty/Raw toggle, paging, keyboard jumps and Save keep working.
 - [ ] AC5 **Request body.** The JSON and text body editor soft-wraps with a line-number gutter and highlights JSON, XML or HTML by the body's content type, using the API 201 named. GraphQL editors are unchanged. `BodyEditor::format(&mut self, window, cx)` is public and formats JSON as the existing button does (task 209 binds "Format body" to it).
 - [ ] AC6 **Response header.** Status as a coloured pill, time, size and a checks result chip; the sub-tabs (Body, Headers, Cookies, Checks, Explain) as a segmented control; copy-body and save-to-file as `icon_button`s with tooltips. Copy copies the displayed text (capped as shown). Styles use `ui::style` and theme tokens; magic numbers in owned files move onto the scale.
 - [ ] AC7 Tests:
@@ -49,9 +49,14 @@ through a small internal language interface. The response header takes the
 - `suite-and-lint` command — AC8
   run: `cargo test --workspace --locked && cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings`
 - `render-read` read — AC4, AC5, AC6
-  how: the reviewer checks no `overflow_x_scroll` or horizontal scroll handle remains in the owned views, the gutter and wrap come from the 201 API, and the header uses `ui::style` buttons.
+  how: the reviewer checks no `overflow_x_scroll` or horizontal scroll handle remains in the owned views; the response view keeps `v_virtual_list` with per-row heights from the monospace char width, recomputed on a width change, and the line number on a row's first display line only; the request editor's gutter and wrap come from the 201 API; and the header uses `ui::style` buttons.
 
 ## Out of scope
 - `{{var}}` highlighting inside body editors and the GraphQL items (intake `fu-193-graphql-editor`, t-614x).
 - A Compare segment in the response header and Find in response (open question; see 209).
 - Menu and shortcut wiring for Format body (209).
+
+## Amendments
+- 2026-11-30, before wave 2 (user decision):
+  1. Depends: 201 removed, leaving 200. Reason: 201 was a research spike; it is retired with its outcome on main, and rig will never mark it merged.
+  2. AC4 and `render-read` (spike fit): the response view keeps `v_virtual_list` with per-row heights computed from the monospace char width, puts the line number on a row's first display line only, and recomputes the heights when the width changes. Reason: this is how the 201 outcome fits wrapped rows to the existing virtual list.

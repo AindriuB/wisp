@@ -2,7 +2,7 @@
 
 **Repo:** .
 **Round:** 0
-**Depends on:** 201, 211
+**Depends on:** 211
 **Owns:**
 - crates/app/src/main.rs (the screen hook only)
 - crates/app/src/workspace.rs (insertions only, reached only through the screen hook)
@@ -23,9 +23,9 @@ states, 4 buttons, toolbar and menus.
 - Worktree: `git worktree add`; `export CARGO_TARGET_DIR=/Users/Andrew/workspace/wisp/target/wt-212`. Foreground commands only; stop only a pid you launched; never `pkill` or `killall`.
 
 ## Acceptance
-- [ ] AC1 A `WISP_SCREEN=<board>` hook (`main`, `variables`, `url-states`, `menus`) opens the fixture collection from `scripts/screens/fixture/`, puts the window in that board's state by dispatching existing actions, and stays inert when the variable is unset. It reads no user settings: it runs against a temporary settings and data directory. Tests named `screen_hook_*` cover: unset is inert; each board name parses; an unknown name is refused with a message.
+- [ ] AC1 A `WISP_SCENE=<scene>` hook (`main`, `variables`, `url-states`, `menus`, `buttons`) opens the fixture collection from `scripts/screens/fixture/`, puts the window in that scene's state by dispatching existing actions, and stays inert when the variable is unset. It reads no user settings: it runs against a temporary settings and data directory. Tests named `screen_hook_*` cover: unset is inert; each scene name parses; an unknown name is refused with a message.
 - [ ] AC2 The fixture collection has requests with request, folder, environment and collection variables, one missing variable and one file-store secret whose value is the canary `wisp-screens-not-a-secret`; no real credential is in it.
-- [ ] AC3 The CI Linux leg captures 8 PNGs (4 boards × light and dark) at 1280×800 and uploads them as one artifact named `screens-<sha>`. A capture that fails or produces an empty file fails the step with the board's name.
+- [ ] AC3 The CI Linux leg captures 10 PNGs (5 scenes × light and dark) at 1280×800 and uploads them as one artifact named `screens-<sha>`. A capture that fails or produces an empty file fails the step with the scene's name.
 - [ ] AC4 In the `variables` and `url-states` shots the canary is masked (checked by the reviewer on the artifact).
 - [ ] AC5 The added job time is stated in the PR from a green run.
 - [ ] AC6 No file outside Owns changes; no new dependency; fmt, clippy, shellcheck on the new scripts and the workspace suite pass.
@@ -34,14 +34,20 @@ states, 4 buttons, toolbar and menus.
 - `screens-run` command — AC3
   run: `gh run list --workflow measure.yml --branch "$(git branch --show-current)" --limit 1 --json conclusion -q '.[0].conclusion' | grep -x success`
 - `hook-inert` command — AC1
-  run: `cargo test -p wisp-app --locked screen_hook 2>&1 | tee /dev/stderr | grep -E 'test result: ok\. ([2-9]|[1-9][0-9]+) passed; 0 failed; 0 ignored'`
+  run: `cargo test -p wisp-app --locked screen_hook 2>&1 | tee /dev/stderr | grep -E 'test result: ok\. ([3-9]|[1-9][0-9]+) passed; 0 failed; 0 ignored'`
 - `scope` command — AC6
   run: `test "$(git diff --name-only main...HEAD | grep -v -e '^crates/app/src/main\.rs$' -e '^crates/app/src/workspace\.rs$' -e '^scripts/screens/' -e '^\.github/workflows/measure\.yml$' -e '^\.github/workflows/screens\.yml$' -e '^docs/plan/tasks/212-' | wc -l | tr -d ' ')" = 0`
 - `lint` command — AC6
   run: `shellcheck scripts/screens/*.sh && cargo test --workspace --locked && cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings`
 - `shots-read` read — AC2, AC4, AC5
-  how: the reviewer opens the artifact, finds each board in both themes, and confirms the canary is masked and the fixture holds no real credential.
+  how: the reviewer opens the artifact, finds each of the 5 scenes in both themes, and confirms the canary is masked and the fixture holds no real credential.
 
 ## Out of scope
 - Image diffing or golden screenshots; macOS or Windows captures.
 - Changing what `measure.sh` measures.
+
+## Amendments
+- 2026-11-30, before wave 2 (user decision):
+  1. Depends: 201 removed, leaving 211. Reason: 201 was a research spike; it is retired with its outcome on main, and rig will never mark it merged.
+  2. AC1, AC3, `shots-read` (171-1): `WISP_SCREEN` renamed `WISP_SCENE`; 5 scenes (main, variables, url-states, menus, buttons) captured as 10 PNGs in light and dark. Reason: align with the spec's spike outcome.
+  3. `hook-inert` (171-3): the regex lower bound `[2-9]` becomes `[3-9]`. Reason: AC1 names at least three `screen_hook_*` tests, so a gate of 2 let one be missing.
