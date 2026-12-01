@@ -488,7 +488,7 @@ pub enum CloseAnswer {
 }
 
 impl VariablesView {
-    fn env_action(&mut self, action: EnvAction, cx: &mut Context<Self>) {
+    pub(crate) fn env_action(&mut self, action: EnvAction, cx: &mut Context<Self>) {
         // A store move under a running Save would change the store the Save assumed.
         if self.saving {
             self.message = Some("Wait for the save to finish".into());
