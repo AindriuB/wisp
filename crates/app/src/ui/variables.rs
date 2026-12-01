@@ -659,19 +659,33 @@ impl VariablesView {
             SecretValue::new(self.value_input.read(cx).value().to_string())
         };
         let has_env = snap.env.is_some();
+        let request: Vec<String> = snap.request.vars.iter().map(|v| v.name.clone()).collect();
+        let name = self.editor_name(&ed, cx);
         let built = if from_env {
             let name = ed
                 .name
                 .clone()
                 .or_else(|| ed.rename_from.clone())
-                .unwrap_or_else(|| self.editor_name(&ed, cx));
-            ed.form.env_removal(name, has_env)
+                .unwrap_or_else(|| name.clone());
+            ed.form.env_removal(name, has_env, &request).map(Some)
         } else {
-            ed.form
-                .edit(self.editor_name(&ed, cx), value, delete, has_env)
+            ed.form.edit(name.clone(), value, delete, has_env, &request)
         };
         let edit = match built {
-            Ok(e) => e,
+            Ok(Some(e)) => e,
+            Ok(None) => {
+                // Nothing changes: the stored value stays, and so does no pending edit for it.
+                self.pending.retain(|e| e.key() != name.trim());
+                if self.pending.is_empty() {
+                    self.target = None;
+                    self.target_tab = None;
+                }
+                self.editor = None;
+                self.message = Some("Unchanged: the stored secret is kept".into());
+                self.clear_inputs(window, cx);
+                cx.notify();
+                return;
+            }
             Err(e) => {
                 self.message = Some(e.into());
                 cx.notify();

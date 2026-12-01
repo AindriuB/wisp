@@ -367,6 +367,9 @@ fn unchecking_secret_waits_for_the_plain_text_confirmation(cx: &mut TestAppConte
             Some("Confirm writing the value in plain text first")
         );
         v.editor.as_mut().unwrap().form.confirm_plain();
+        // `token` is a credential name, so its value is typed in the masked input.
+        v.secret_input
+            .update(cx, |i, cx| i.set_value("now-plain", window, cx));
         v.apply_editor(false, window, cx);
         assert_eq!(v.pending().len(), 1);
     });
@@ -1036,4 +1039,61 @@ fn close_and_save_when_blocked_stays_open_with_the_note(cx: &mut TestAppContext)
     cx.run_until_parked();
     assert!(!dismissed.get());
     assert!(!read(&fx, "environments/dev.toml").contains("waits"));
+}
+
+// ---- data-loss fixes ----
+
+/// f-pzd7: Apply on a secret whose input was left empty keeps the stored secret.
+#[gpui::test]
+fn an_untouched_secret_apply_keeps_the_secret(cx: &mut TestAppContext) {
+    for env in ["dev", "file"] {
+        let fx = fixture(cx, env);
+        let name = if env == "dev" { "token" } else { "fkey" };
+        let (v, cx) = &mut view(&fx, cx);
+        v.update_in(cx, |v, window, cx| {
+            v.open_editor(Some(name.into()), window, cx);
+            assert!(v.editor.as_ref().unwrap().secret);
+            v.apply_editor(false, window, cx);
+            assert!(v.pending().is_empty(), "nothing changed");
+            v.save(cx);
+        });
+        cx.run_until_parked();
+        if env == "dev" {
+            assert_eq!(stored(&fx, "dev", "token").as_deref(), Some(SENTINEL));
+        } else {
+            assert!(read(&fx, "environments/file.secrets.toml").contains(SENTINEL));
+        }
+    }
+}
+
+/// f-pzd7: unchecking Secret with nothing typed is refused: the stored value is never shown,
+/// so writing the empty input would blank it. A typed value is written and the secret removed.
+#[gpui::test]
+fn unchecking_secret_needs_a_typed_value(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    let (v, cx) = &mut view(&fx, cx);
+    v.update_in(cx, |v, window, cx| {
+        v.open_editor(Some("token".into()), window, cx);
+        v.set_secret(false, window, cx);
+        v.editor.as_mut().unwrap().form.confirm_plain();
+        v.apply_editor(false, window, cx);
+        assert!(v.pending().is_empty(), "the empty value was refused");
+        let m = v.message().unwrap_or_default().to_string();
+        assert!(m.contains("Type the value"), "{m}");
+        v.save(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(stored(&fx, "dev", "token").as_deref(), Some(SENTINEL));
+    assert!(!read(&fx, "environments/dev.toml").contains("token ="));
+    v.update_in(cx, |v, window, cx| {
+        // `token` is a credential name, so its value is typed in the masked input.
+        v.secret_input
+            .update(cx, |i, cx| i.set_value("now-plain", window, cx));
+        v.apply_editor(false, window, cx);
+        assert_eq!(v.pending().len(), 1);
+        v.save(cx);
+    });
+    cx.run_until_parked();
+    assert!(read(&fx, "environments/dev.toml").contains("now-plain"));
+    assert!(stored(&fx, "dev", "token").is_none());
 }

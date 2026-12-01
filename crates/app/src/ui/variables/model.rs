@@ -426,7 +426,8 @@ impl Edit {
         self.rename_from.as_deref().unwrap_or(&self.name)
     }
 
-    pub fn validate(&self, has_env: bool) -> Result<(), &'static str> {
+    /// Refuse an edit Save would misplace. `request` holds the request's variable names now.
+    pub fn validate(&self, has_env: bool, request: &[String]) -> Result<(), &'static str> {
         if self.name.is_empty() {
             return Err("Enter a variable name");
         }
@@ -441,7 +442,17 @@ impl Edit {
         {
             return Err(RENAME_NOTE);
         }
+        // Renaming onto a name the request already uses would leave two of it, and the
+        // first, the one that wins, would be overwritten.
+        if self.rename_clash(request) {
+            return Err(RENAME_TAKEN);
+        }
         Ok(())
+    }
+
+    /// True when this renames onto a name `request` already uses.
+    pub fn rename_clash(&self, request: &[String]) -> bool {
+        self.rename_from.is_some() && request.contains(&self.name)
     }
 }
 
@@ -649,6 +660,13 @@ pub fn run_edits(
             env_secret: secrets.iter().any(|n| n == name),
             request_var: reqs.iter().any(|n| n == name),
         };
+        // Checked again against the state Save sees: an earlier edit may have taken the name.
+        if edit.rename_clash(&reqs) {
+            return RunResult {
+                saved: i,
+                error: Some((name.to_string(), RENAME_TAKEN.to_string())),
+            };
+        }
         let ops = plan(edit, &ex);
         let applied = apply(&ops, b);
         for op in &ops[..applied.done] {
@@ -719,6 +737,13 @@ pub fn touches_env(edit: &Edit) -> bool {
 /// Why a renamed variable cannot be secret or live elsewhere.
 pub const RENAME_NOTE: &str =
     "A renamed variable stays in this request: save the rename first, then change where it lives";
+
+/// Why a rename onto a name the request already uses is refused.
+pub const RENAME_TAKEN: &str = "This request already has a variable with that name";
+
+/// Why unchecking Secret with nothing typed is refused.
+pub const TYPE_PLAIN_VALUE: &str =
+    "Type the value to write in plain text: a secret's stored value is never shown here";
 
 /// What a set of pending edits was made against: the tab, its collection, its folder chain and
 /// the environment. Save writes only here.
@@ -922,7 +947,12 @@ impl Form {
 
     /// The removal of `name` from the environment: its secret if the environment keeps one,
     /// else its variable. Never a request removal, whatever place the panel shows.
-    pub fn env_removal(&self, name: String, has_env: bool) -> Result<Edit, &'static str> {
+    pub fn env_removal(
+        &self,
+        name: String,
+        has_env: bool,
+        request: &[String],
+    ) -> Result<Edit, &'static str> {
         let edit = Edit {
             name,
             value: SecretValue::new(String::new()),
@@ -932,20 +962,32 @@ impl Form {
             rename_from: None,
         }
         .normalised();
-        edit.validate(has_env)?;
+        edit.validate(has_env, request)?;
         Ok(edit)
     }
 
-    /// The pending edit for the panel as it stands, or why there is none.
+    /// The pending edit for the panel as it stands: `None` when nothing changes, or why there
+    /// is none. A stored secret is never loaded into the panel, so its empty input means "keep
+    /// it", and replacing it with a plain value needs that value typed.
     pub fn edit(
         &self,
         name: String,
         value: SecretValue,
         delete: bool,
         has_env: bool,
-    ) -> Result<Edit, &'static str> {
+        request: &[String],
+    ) -> Result<Option<Edit>, &'static str> {
         if !delete && needs_plain_confirm(self.was_secret, self.secret, self.plain_confirmed) {
             return Err("Confirm writing the value in plain text first");
+        }
+        let empty = value.expose().is_empty();
+        if !delete && empty && self.existing.env_secret && self.rename_from.is_none() {
+            if self.secret {
+                return Ok(None);
+            }
+            if self.place == Place::Environment {
+                return Err(TYPE_PLAIN_VALUE);
+            }
         }
         if let Some(why) = self.secret_lock.filter(|_| self.secret) {
             return Err(why);
@@ -967,8 +1009,8 @@ impl Form {
             rename_from: self.rename_from.clone(),
         }
         .normalised();
-        edit.validate(has_env)?;
-        Ok(edit)
+        edit.validate(has_env, request)?;
+        Ok(Some(edit))
     }
 }
 
@@ -1320,11 +1362,11 @@ mod tests {
     fn validation_catches_blank_names_and_a_missing_environment() {
         let mut e = edit(false, Place::Request);
         e.name = "  ".into();
-        assert!(e.clone().normalised().validate(true).is_err());
+        assert!(e.clone().normalised().validate(true, &[]).is_err());
         let e = edit(true, Place::Environment);
-        assert!(e.validate(false).is_err());
-        assert!(e.validate(true).is_ok());
-        assert!(edit(false, Place::Request).validate(false).is_ok());
+        assert!(e.validate(false, &[]).is_err());
+        assert!(e.validate(true, &[]).is_ok());
+        assert!(edit(false, Place::Request).validate(false, &[]).is_ok());
     }
 
     #[test]
@@ -1431,7 +1473,8 @@ mod tests {
         assert!(!f.secret);
         assert_eq!(f.place, Place::Request);
         let e = f
-            .edit("tok2".into(), SecretValue::new(SECRET), false, true)
+            .edit("tok2".into(), SecretValue::new(SECRET), false, true, &[])
+            .unwrap()
             .unwrap();
         assert_eq!(
             plan(&e, &Existing::default()),
@@ -1455,7 +1498,7 @@ mod tests {
             delete: false,
             rename_from: Some("api_token".into()),
         };
-        assert_eq!(bad.validate(true), Err(RENAME_NOTE));
+        assert_eq!(bad.validate(true, &[]), Err(RENAME_NOTE));
         assert!(
             plan(&bad, &Existing::default())
                 .iter()
@@ -1482,7 +1525,7 @@ mod tests {
         );
         f.set_secret(false);
         assert!(
-            f.edit("k".into(), SecretValue::new(""), false, true)
+            f.edit("k".into(), SecretValue::new(""), false, true, &[])
                 .is_err()
         );
         f.confirm_plain();
@@ -1490,7 +1533,7 @@ mod tests {
         f.set_place(Place::Collection);
         assert!(!f.plain_confirmed, "a new file needs a new confirmation");
         assert!(
-            f.edit("k".into(), SecretValue::new(""), false, true)
+            f.edit("k".into(), SecretValue::new(""), false, true, &[])
                 .is_err()
         );
     }
@@ -1558,5 +1601,70 @@ mod tests {
         .normalised();
         assert_eq!(back.rename_from, None);
         assert_eq!(back.key(), "a");
+    }
+
+    /// f-fky8: a rename onto a name the request already uses is refused, at Apply and at Save.
+    #[test]
+    fn a_rename_onto_a_used_name_is_refused() {
+        let e = Edit {
+            name: "a".into(),
+            value: SecretValue::new("3"),
+            secret: false,
+            place: Place::Request,
+            delete: false,
+            rename_from: Some("b".into()),
+        };
+        let names = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(e.validate(true, &names), Err(RENAME_TAKEN));
+        assert_eq!(e.validate(true, &["b".to_string()]), Ok(()));
+        let mut f = form(Some(VarSource::Request));
+        f.rename(Some("b".into()));
+        assert_eq!(
+            f.edit("a".into(), SecretValue::new("3"), false, true, &names),
+            Err(RENAME_TAKEN)
+        );
+        // At Save: nothing is written.
+        let mut log = Log::default();
+        let r = run_edits(&[e], None, &[var("a", "1"), var("b", "2")], &[], &mut log);
+        assert_eq!(r.saved, 0);
+        assert!(r.error.is_some());
+        assert!(log.calls.is_empty());
+    }
+
+    /// f-pzd7 in the model: an empty input keeps a stored secret, and replacing it with a plain
+    /// value needs a typed value.
+    #[test]
+    fn an_empty_input_never_blanks_a_stored_secret() {
+        let ex = Existing {
+            env_secret: true,
+            ..Existing::default()
+        };
+        let mut f = Form::open(
+            true,
+            Place::Environment,
+            true,
+            ex,
+            Some(&VarSource::Secret),
+            None,
+        );
+        let empty = || SecretValue::new("");
+        assert_eq!(f.edit("k".into(), empty(), false, true, &[]), Ok(None));
+        f.set_secret(false);
+        f.confirm_plain();
+        assert_eq!(
+            f.edit("k".into(), empty(), false, true, &[]),
+            Err(TYPE_PLAIN_VALUE)
+        );
+        assert!(
+            f.edit("k".into(), SecretValue::new("v"), false, true, &[])
+                .unwrap()
+                .is_some()
+        );
+        // Removing still works.
+        assert!(
+            f.edit("k".into(), empty(), true, true, &[])
+                .unwrap()
+                .is_some()
+        );
     }
 }
