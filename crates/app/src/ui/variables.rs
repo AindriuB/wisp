@@ -472,6 +472,12 @@ pub enum CloseAnswer {
 
 impl VariablesView {
     fn env_action(&mut self, action: EnvAction, cx: &mut Context<Self>) {
+        // A store move under a running Save would change the store the Save assumed.
+        if self.saving {
+            self.message = Some("Wait for the save to finish".into());
+            cx.notify();
+            return;
+        }
         self.workspace
             .update(cx, |w, cx| w.request_env_action(action, cx));
     }
@@ -1168,6 +1174,7 @@ impl VariablesView {
             )
         };
         let keychain_ok = matches!(probe, Some(Ok(())));
+        let saving = self.saving;
         let text = store_line(&env.name, &s.store.text(status.as_ref()));
         let mut col = v_flex()
             .gap_1()
@@ -1195,7 +1202,7 @@ impl VariablesView {
             menu =
                 menu.child(
                     style::secondary("var-to-keychain", "Keychain", ButtonSize::Small)
-                        .disabled(!keychain_ok)
+                        .disabled(!keychain_ok || saving)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.env_action(EnvAction::MoveToKeychain, cx)
                         })),
@@ -1204,7 +1211,7 @@ impl VariablesView {
         if pm.move_to_file {
             menu = menu.child(
                 style::secondary("var-to-file", "file", ButtonSize::Small)
-                    .disabled(!keychain_ok)
+                    .disabled(!keychain_ok || saving)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.env_action(EnvAction::MoveToFile { allow_drop: false }, cx)
                     })),
@@ -1217,13 +1224,14 @@ impl VariablesView {
                     format!("Import {}.secrets.toml", env.name),
                     ButtonSize::Small,
                 )
-                .disabled(!keychain_ok)
+                .disabled(!keychain_ok || saving)
                 .on_click(cx.listener(|this, _, _, cx| this.env_action(EnvAction::ImportFile, cx))),
             );
         }
         if s.store == Store::Unbound {
             menu = menu.child(
                 style::secondary("var-bind", "Enable keychain secrets…", ButtonSize::Small)
+                    .disabled(saving)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.env_action(EnvAction::Bind { retry: None }, cx)
                     })),

@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use wisp_core::request::{CollectionDefaults, Environment, FolderDefaults};
 use wisp_storage::collection::{save_collection_defaults, save_folder_defaults};
 use wisp_storage::data_dir::DataDir;
-use wisp_storage::environment::save_environment_locked;
+use wisp_storage::environment::{save_environment_locked, save_plain_vars_locked};
 use wisp_storage::vault::{SecretValue, VaultCtx};
 
 use super::model::{Backend, Op, Store, remove_var, set_var};
@@ -69,21 +69,17 @@ impl StoreBackend {
             .ok_or_else(|| "The data directory is unknown: nothing was saved".to_string())
     }
 
-    /// Save the environment's file(s). Keychain mode never passes a secret to the file writer.
+    /// Save the environment's file(s). Keychain mode never passes a secret to the file writer:
+    /// it uses the plain-vars-only save, which re-checks the store mode under the lock.
     fn save_env(&self) -> Result<(), String> {
         let env = self.loaded_env()?;
         let ctx = self.ctx()?;
-        let to_save = if self.store == Store::File {
-            env.clone()
+        if self.store == Store::File {
+            save_environment_locked(&self.root, env, &ctx)
         } else {
-            Environment {
-                name: env.name.clone(),
-                vars: env.vars.clone(),
-                secrets: Vec::new(),
-            }
-        };
-        save_environment_locked(&self.root, &to_save, &ctx)
-            .map_err(|e| vault::save_failure_notice(&e))
+            save_plain_vars_locked(&self.root, &env.name, &env.vars, &ctx)
+        }
+        .map_err(|e| vault::save_failure_notice(&e))
     }
 
     fn run_vault(&self, action: &EnvAction) -> Result<(), String> {

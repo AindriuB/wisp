@@ -1097,3 +1097,76 @@ fn unchecking_secret_needs_a_typed_value(cx: &mut TestAppContext) {
     assert!(read(&fx, "environments/dev.toml").contains("now-plain"));
     assert!(stored(&fx, "dev", "token").is_none());
 }
+
+/// f-1xe3: a Save that planned for keychain mode must not write after the store moved to file.
+#[gpui::test]
+fn the_backend_refuses_a_plain_write_after_the_store_moved_to_file(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    let id = CollectionId::parse(ID).unwrap();
+    write(
+        fx.root.join("environments/kc.toml"),
+        "secrets = \"keychain\"\nsecret_names = [\"A\", \"B\"]\n[vars]\nhost = \"h\"\n",
+    );
+    for n in ["A", "B"] {
+        fx.store
+            .set(
+                &secret_account(&id, "kc", n),
+                &SecretValue::new(format!("val-{n}")),
+            )
+            .unwrap();
+    }
+    let data = DataDir::at(fx._dir.path().join("data"));
+    let mut b = StoreBackend {
+        root: fx.root.clone(),
+        env: Some(wisp_core::request::Environment {
+            name: "kc".into(),
+            vars: vec![Var {
+                name: "host".into(),
+                value: "h".into(),
+            }],
+            secrets: Vec::new(),
+        }),
+        env_loaded: true,
+        store: Store::Keychain,
+        data: Some(data.clone()),
+        stores: fx.store.clone(),
+        folders: Vec::new(),
+        collection: Default::default(),
+        request_ops: Vec::new(),
+    };
+    wisp_storage::vault::migrate_to_file(
+        &fx.root,
+        "kc",
+        &id,
+        &*fx.store,
+        false,
+        &wisp_storage::vault::VaultCtx::new(data),
+    )
+    .unwrap();
+    let before = read(&fx, "environments/kc.secrets.toml");
+    assert!(b.set_env_var("host", "x").is_err());
+    assert!(b.remove_env_var("host").is_err());
+    let after = read(&fx, "environments/kc.secrets.toml");
+    assert_eq!(before, after);
+    assert!(
+        after.contains("val-A") && after.contains("val-B"),
+        "{after}"
+    );
+}
+
+/// f-1xe3: the store menu and `env_action` wait while a Save runs.
+#[gpui::test]
+fn store_actions_wait_while_a_save_runs(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    let (v, cx) = &mut view(&fx, cx);
+    v.update(cx, |v, cx| {
+        v.hold(vec![edit("a", "1", false, Place::Collection)], cx);
+        v.save(cx);
+        assert!(v.saving);
+        v.env_action(EnvAction::MoveToFile { allow_drop: false }, cx);
+        assert_eq!(v.message(), Some("Wait for the save to finish"));
+    });
+    cx.run_until_parked();
+    let dev = read(&fx, "environments/dev.toml");
+    assert!(dev.contains("keychain"), "the store did not move: {dev}");
+}
