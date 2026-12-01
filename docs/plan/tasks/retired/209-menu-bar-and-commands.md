@@ -78,3 +78,6 @@ Send refuses, and offers Open Variables, when the request uses a variable with n
 - 2026-12-01, after full-branch re-review (user decision):
   1. AC6 + Goal (f-x8c3): "Send anyway" is dropped. A used variable with no winner shows "No value for: a, b" with Open Variables and Cancel only; nothing is sent and no "Cannot send" error follows. The guard confirmation still runs when every variable has a value. Reason: the core resolver refuses any unresolved variable (`crates/core/src/resolve/engine.rs` around :297-302 and :406), so "Send anyway" could never send.
   2. Owns (f-d480): Owns gains `crates/app/src/ui/variables/tests.rs`, only for the AC10 refusal test, and the `scope` check allows it. Reason: `VariablesView`'s tests live in that file, so the AC10 test belongs there and it was outside Owns.
+
+## Outcome
+Merged at a9e680e (verified, reviewer APPROVE after 1 review round). The menu bar and command registry landed with AC1-AC10 as amended: no "Send anyway" (AC6), Tab/Enter/Space access to the in-window menu with Alt/F10 deferred (AC3), and Secrets storage routed through `VariablesView::env_action` (AC10). Hand checks of the menu, prompt and clipboard flows, and any run of the Windows and Linux in-window menu, are still owed. See HISTORY "0.6.0 menu bar and commands (task 209)".

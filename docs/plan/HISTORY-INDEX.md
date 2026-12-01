@@ -20,6 +20,7 @@ no row is one `planner` cannot find, and will re-plan.
 
 | Date | Task IDs | Summary | Heading (grep this exact string) |
 |---|---|---|---|
+| 2026-12-01 | 209 | Menu bar and command registry (native on macOS, `AppMenuBar` elsewhere), Copy as curl, Secrets storage guarded by Save (AC10), no "Send anyway"; Alt/F10 deferred | ## 2026-12-01 — 0.6.0 menu bar and commands (task 209) |
 | 2026-12-01 | 210 | 0.6.0 wave 2 sizes: Windows GUI 16,211,968 B (+374,784 B over wave 1, not attributable per task, f-h4tk); CLIs unchanged | ## 2026-12-01 — 0.6.0 wave 2 sizes measured (task 210) |
 | 2026-12-01 | 206, 215 | Variables view with per-layer save; save lifetime fixes (store-mode re-check, plain-vars-only environment save, quit prompt for pending edits) | ## 2026-12-01 — Variables view (task 206) and its save lifetime fixes (task 215) |
 | 2026-11-30 | 200, 202, 203 | 0.6.0 wave 1: palette, scales, buttons and icons; `list_vars`; `to_curl` with masking, `--data-raw`, `--form-string`, `--head` | ## 2026-11-30 — 0.6.0 wave 1: design tokens, variable listing and curl rendering (tasks 200, 202, 203) |
