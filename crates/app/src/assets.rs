@@ -90,7 +90,6 @@ mod tests {
         ChevronLeft,
         ChevronRight,
         Close,
-        Settings,
         Copy,
         ExternalLink,
         Eye,
@@ -101,6 +100,7 @@ mod tests {
         Plus,
         Replace,
         Search,
+        Settings,
         TriangleAlert,
     );
 

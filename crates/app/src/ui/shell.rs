@@ -9,7 +9,7 @@ use std::time::SystemTime;
 
 use gpui::{
     AnyElement, Context, InteractiveElement as _, ParentElement, SharedString,
-    StatefulInteractiveElement as _, Styled, actions, div, px,
+    StatefulInteractiveElement as _, Styled, actions, div,
 };
 use gpui_component::menu::DropdownMenu as _;
 use gpui_component::{ActiveTheme as _, IconName};
@@ -130,16 +130,25 @@ pub fn history_text(off: bool, bodies: bool) -> &'static str {
     }
 }
 
-/// "Saved HH:MM" (UTC; the app has no time-zone source) or "Not saved".
+/// "Saved HH:MM" in local time, or "Not saved".
 pub fn saved_text(saved: Option<SystemTime>) -> String {
-    let Some(secs) = saved
-        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-    else {
-        return "Not saved".into();
-    };
-    let day = secs % 86_400;
-    format!("Saved {:02}:{:02}", day / 3600, day % 3600 / 60)
+    saved_text_in(saved, &chrono::Local)
+}
+
+/// `saved_text` in a given zone, so tests do not depend on the machine's.
+fn saved_text_in<Tz: chrono::TimeZone>(saved: Option<SystemTime>, tz: &Tz) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    match saved {
+        Some(t) => format!(
+            "Saved {}",
+            chrono::DateTime::<chrono::Utc>::from(t)
+                .with_timezone(tz)
+                .format("%H:%M")
+        ),
+        None => "Not saved".into(),
+    }
 }
 
 /// When the file behind a tab was last written.
@@ -350,7 +359,11 @@ pub fn empty_state(recent: Vec<RecentEntry>, cx: &mut Context<WorkspaceView>) ->
             .on_click(run(|| Box::new(OpenImport))),
         );
     let has_recent = !recent.is_empty();
-    let mut list = div().flex().flex_col().gap(style::SPACE_1).w(px(480.));
+    let mut list = div()
+        .flex()
+        .flex_col()
+        .gap(style::SPACE_1)
+        .w(style::SPACE_6 * 15.);
     for (ix, e) in recent.into_iter().enumerate() {
         let path = e.path.clone();
         let mut row = div()
@@ -371,7 +384,9 @@ pub fn empty_state(recent: Vec<RecentEntry>, cx: &mut Context<WorkspaceView>) ->
         if e.found {
             row = row.child(
                 style::quiet(("recent-open", ix), "Open", ButtonSize::Small).on_click(run(
-                    move || open_recent_action(ix).expect("at most RECENT_LIMIT entries"),
+                    // recent_entries caps at RECENT_LIMIT and open_recent_action covers
+                    // 0..RECENT_LIMIT, so ix is always in range.
+                    move || open_recent_action(ix).expect("ix < RECENT_LIMIT"),
                 )),
             );
         } else {
@@ -451,8 +466,14 @@ mod tests {
     fn saved_time_text() {
         assert_eq!(saved_text(None), "Not saved");
         let t = SystemTime::UNIX_EPOCH + Duration::from_secs(86_400 * 3 + 14 * 3600 + 2 * 60 + 59);
-        assert_eq!(saved_text(Some(t)), "Saved 14:02");
-        assert_eq!(saved_text(Some(SystemTime::UNIX_EPOCH)), "Saved 00:00");
+        assert_eq!(saved_text_in(Some(t), &chrono::Utc), "Saved 14:02");
+        let plus2 = chrono::FixedOffset::east_opt(2 * 3600).unwrap();
+        assert_eq!(saved_text_in(Some(t), &plus2), "Saved 16:02");
+        assert_eq!(
+            saved_text_in(Some(SystemTime::UNIX_EPOCH), &chrono::Utc),
+            "Saved 00:00"
+        );
+        assert!(saved_text(Some(t)).starts_with("Saved "));
     }
 
     #[test]

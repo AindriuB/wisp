@@ -1284,26 +1284,28 @@ impl Render for WorkspaceView {
                 let suffix = if shell::show_unsaved_dot(dirty, false) {
                     // The dot stands in for the close button until the pointer is on it.
                     let dot = div()
-                        .id(("tab-dot", ix))
                         .w(style::SPACE_5)
                         .flex()
                         .justify_center()
                         .group_hover(group.clone(), |s| s.hidden())
-                        .tooltip(|window, cx| Tooltip::new("Unsaved changes").build(window, cx))
                         .child(
                             div()
                                 .size(style::SPACE_2)
                                 .rounded(style::RADIUS_PILL)
                                 .bg(style::unsaved_dot_color(cx)),
                         );
+                    // The tooltip sits on the group, which stays under the pointer; the dot
+                    // hides on hover. The close button's own tooltip wins over it.
                     div()
+                        .id(("tab-suffix", ix))
                         .group(group.clone())
+                        .tooltip(|window, cx| Tooltip::new("Unsaved changes").build(window, cx))
                         .flex()
                         .items_center()
                         .child(dot)
                         .child(div().hidden().group_hover(group, |s| s.flex()).child(close))
                 } else {
-                    div().child(close)
+                    div().id(("tab-suffix", ix)).child(close)
                 };
                 Tab::new().label(t.title()).suffix(suffix)
             })

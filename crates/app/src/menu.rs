@@ -149,7 +149,7 @@ fn sub(label: &'static str, entries: Vec<Entry>) -> Entry {
     Entry::Submenu { label, entries }
 }
 
-/// The menus, in order. Not in the table: Recent, Duplicate, Find in response, Compare with
+/// The menus, in order. Not in the table: Duplicate, Find in response, Compare with
 /// previous and Zoom (no capability yet).
 pub fn model() -> Vec<MenuDef> {
     use CommandId as C;

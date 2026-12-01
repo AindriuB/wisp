@@ -8616,6 +8616,7 @@ name = "wisp-app"
 version = "0.5.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "gpui-component",
  "gpui-pre",
  "gpui-pre-platform",
