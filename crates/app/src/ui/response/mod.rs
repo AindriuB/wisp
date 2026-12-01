@@ -195,6 +195,14 @@ impl ResponsePane {
         }
     }
 
+    /// Show the sub-tab `sub` (the Explain command).
+    pub fn select_sub_tab(&mut self, sub: ResponseSubTab, cx: &mut Context<Self>) {
+        self.tab.update(cx, |t, cx| {
+            t.response_tab = sub;
+            cx.emit(TabEvent::ResponseChanged);
+        });
+    }
+
     fn status_line(&self, r: &ResponseState, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let row = || div().flex().items_center().gap_2().px_2().py_1();
         let theme = cx.theme();

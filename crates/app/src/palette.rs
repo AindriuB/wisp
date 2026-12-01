@@ -30,6 +30,20 @@ pub enum CommandId {
     ToggleConfirmSend,
     Variables,
     ShareSecrets,
+    NewFolder,
+    FormatBody,
+    Explain,
+    CopyResolvedUrl,
+    CopyAsCurl,
+    CopyAsCurlSecrets,
+    DeleteRequest,
+    SaveAndClose,
+    ToggleSidebar,
+    ThemeSystem,
+    ThemeLight,
+    ThemeDark,
+    SecretsKeychain,
+    SecretsFile,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,7 +77,7 @@ pub struct Match {
 }
 
 impl CommandId {
-    pub const ALL: [CommandId; 24] = [
+    pub const ALL: [CommandId; 38] = [
         CommandId::Send,
         CommandId::Save,
         CommandId::NewRequest,
@@ -88,6 +102,20 @@ impl CommandId {
         CommandId::ToggleConfirmSend,
         CommandId::Variables,
         CommandId::ShareSecrets,
+        CommandId::NewFolder,
+        CommandId::FormatBody,
+        CommandId::Explain,
+        CommandId::CopyResolvedUrl,
+        CommandId::CopyAsCurl,
+        CommandId::CopyAsCurlSecrets,
+        CommandId::DeleteRequest,
+        CommandId::SaveAndClose,
+        CommandId::ToggleSidebar,
+        CommandId::ThemeSystem,
+        CommandId::ThemeLight,
+        CommandId::ThemeDark,
+        CommandId::SecretsKeychain,
+        CommandId::SecretsFile,
     ];
 
     pub fn label(self) -> &'static str {
@@ -116,6 +144,20 @@ impl CommandId {
             CommandId::ToggleConfirmSend => "Toggle confirm before send (this environment)",
             CommandId::Variables => "Variables…",
             CommandId::ShareSecrets => "Share keychain secrets with another folder…",
+            CommandId::NewFolder => "New folder…",
+            CommandId::FormatBody => "Format body",
+            CommandId::Explain => "Explain request",
+            CommandId::CopyResolvedUrl => "Copy resolved URL",
+            CommandId::CopyAsCurl => "Copy as curl",
+            CommandId::CopyAsCurlSecrets => "Copy as curl with secrets…",
+            CommandId::DeleteRequest => "Delete request…",
+            CommandId::SaveAndClose => "Save and close tab",
+            CommandId::ToggleSidebar => "Show or hide sidebar",
+            CommandId::ThemeSystem => "Theme: system",
+            CommandId::ThemeLight => "Theme: light",
+            CommandId::ThemeDark => "Theme: dark",
+            CommandId::SecretsKeychain => "Secrets storage: keychain",
+            CommandId::SecretsFile => "Secrets storage: file",
         }
     }
 }

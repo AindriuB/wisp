@@ -34,7 +34,30 @@ actions!(
         ToggleConfirmSend,
         ShowVariables,
         ShareKeychainSecrets,
-        Quit
+        Quit,
+        NewFolder,
+        FormatBody,
+        ShowExplain,
+        CopyResolvedUrl,
+        CopyAsCurl,
+        CopyAsCurlSecrets,
+        DeleteRequest,
+        SaveAndClose,
+        ToggleSidebar,
+        ThemeSystem,
+        ThemeLight,
+        ThemeDark,
+        SecretsKeychain,
+        SecretsFile,
+        SelectEnv1,
+        SelectEnv2,
+        SelectEnv3,
+        SelectEnv4,
+        SelectEnv5,
+        SelectEnv6,
+        SelectEnv7,
+        SelectEnv8,
+        SelectEnv9
     ]
 );
 
@@ -75,6 +98,32 @@ const KEYS: [(&str, &str); 12] = [
     ("ctrl-q", "quit"),
     ("ctrl-shift-v", "variables"),
 ];
+
+/// The keystrokes of the first nine environments, in order.
+#[cfg(target_os = "macos")]
+pub const ENV_KEYS: [&str; 9] = [
+    "cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6", "cmd-7", "cmd-8", "cmd-9",
+];
+#[cfg(not(target_os = "macos"))]
+pub const ENV_KEYS: [&str; 9] = [
+    "ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4", "ctrl-5", "ctrl-6", "ctrl-7", "ctrl-8", "ctrl-9",
+];
+
+/// The action that picks the environment at position `ix` (0-based), for `ix < 9`.
+pub fn select_env_action(ix: usize) -> Option<Box<dyn gpui::Action>> {
+    Some(match ix {
+        0 => Box::new(SelectEnv1),
+        1 => Box::new(SelectEnv2),
+        2 => Box::new(SelectEnv3),
+        3 => Box::new(SelectEnv4),
+        4 => Box::new(SelectEnv5),
+        5 => Box::new(SelectEnv6),
+        6 => Box::new(SelectEnv7),
+        7 => Box::new(SelectEnv8),
+        8 => Box::new(SelectEnv9),
+        _ => return None,
+    })
+}
 
 /// The keystroke of entry `index` in `KEYS`; the order below mirrors it.
 const fn key(index: usize) -> &'static str {
@@ -145,6 +194,17 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(key(9), CancelRequest, None),
         KeyBinding::new(key(10), Quit, None),
         KeyBinding::new(VARIABLES_KEY, ShowVariables, None),
+    ]);
+    cx.bind_keys([
+        KeyBinding::new(ENV_KEYS[0], SelectEnv1, None),
+        KeyBinding::new(ENV_KEYS[1], SelectEnv2, None),
+        KeyBinding::new(ENV_KEYS[2], SelectEnv3, None),
+        KeyBinding::new(ENV_KEYS[3], SelectEnv4, None),
+        KeyBinding::new(ENV_KEYS[4], SelectEnv5, None),
+        KeyBinding::new(ENV_KEYS[5], SelectEnv6, None),
+        KeyBinding::new(ENV_KEYS[6], SelectEnv7, None),
+        KeyBinding::new(ENV_KEYS[7], SelectEnv8, None),
+        KeyBinding::new(ENV_KEYS[8], SelectEnv9, None),
     ]);
     #[cfg(target_os = "macos")]
     cx.bind_keys([
@@ -248,6 +308,50 @@ mod tests {
                 "Ctrl+Shift+V"
             }
         );
+    }
+
+    #[test]
+    fn env_bindings_parse_and_use_the_primary_modifier_with_digits_1_to_9() {
+        let primary = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        for (i, k) in ENV_KEYS.iter().enumerate() {
+            let ks = gpui::Keystroke::parse(k).expect("keystroke parses");
+            assert_eq!(ks.key, (i + 1).to_string());
+            assert_eq!(*k, format!("{primary}-{}", i + 1));
+        }
+    }
+
+    #[test]
+    fn env_bindings_do_not_collide_with_other_keys() {
+        for k in ENV_KEYS {
+            assert!(KEYS.iter().all(|(other, _)| *other != k), "{k}");
+        }
+    }
+
+    #[test]
+    fn nine_environment_actions_exist_and_a_tenth_does_not() {
+        for ix in 0..9 {
+            assert!(select_env_action(ix).is_some(), "{ix}");
+        }
+        assert!(select_env_action(9).is_none());
+    }
+
+    #[test]
+    fn env_hint_reads_the_binding() {
+        let os = if cfg!(target_os = "macos") {
+            OperatingSystem::Mac
+        } else {
+            OperatingSystem::Linux
+        };
+        let want = if cfg!(target_os = "macos") {
+            "⌘1"
+        } else {
+            "Ctrl+1"
+        };
+        assert_eq!(format_hint(ENV_KEYS[0], os), want);
     }
 
     #[cfg(target_os = "macos")]

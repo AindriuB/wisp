@@ -20,12 +20,7 @@ than no plan.
 
 ### v0.6.0 (spec agreed 2026-11-21)
 
-Spec: `docs/plan/specs/2026-11-21-wisp-0-6-0.md` (lean-up and polish: visual language, body rendering and highlighting, resolved-URL preview, one Variables view, menu bar, first-run state). The user accepted all recommendations for Q1-Q9, including keeping the resolver's variable precedence. Tasks 200-214 are planned in six waves (`docs/plan/tasks/`). Wave 1 is merged: 200 (design tokens and buttons, PR #172), 201 (GPUI spike, done: outcome in the spec), 202 (core variable listing, PR #173) and 203 (copy-as-curl core, PR #174), main at 343723e. Wave 2: 206 (variables view, PR #182) and 215 (Variables save lifetime, PR #183) are merged, main at 3977131; 204 (PR #179), 205 (PR #181), 207 (PR #180) and 208 (PR #177) are also merged and are recorded separately. Next is wave 3: 209 (menu bar and commands) and 210 (measure wave 2); read the pre-wave fixes for 212 and 205 below first.
-
-### Fix before their waves start (from the PR #171 review)
-- [P3] 171-1: task 212 says `WISP_SCREEN` with 4 boards, but the spec's spike outcome says `WISP_SCENE` with 5 scenes. Align the task with the spec before 212 starts.
-- [P3] 171-2: task 205's AC4 must require an `ActivateToken` key binding, with a test (the spike found none by default).
-- [P3] 171-3: task 212's hook-inert check regex should require at least 3 tests.
+Spec: `docs/plan/specs/2026-11-21-wisp-0-6-0.md` (lean-up and polish: visual language, body rendering and highlighting, resolved-URL preview, one Variables view, menu bar, first-run state). The user accepted all recommendations for Q1-Q9, including keeping the resolver's variable precedence. Tasks 200-214 are planned in six waves (`docs/plan/tasks/`). Wave 1 is merged: 200 (design tokens and buttons, PR #172), 201 (GPUI spike, done: outcome in the spec), 202 (core variable listing, PR #173) and 203 (copy-as-curl core, PR #174), main at 343723e. Wave 2 is merged: 204 (PR #179), 205 (PR #181), 206 (variables view, PR #182, with its fixes in 215, PR #183), 207 (PR #180) and 208 (PR #177); task 210 (measure wave 2) is recorded. The 201 spike is dropped in rig (research only, outcome in the spec). Task 209 (menu bar and commands) is recorded after one review round; its 2026-12-01 user decisions are in HISTORY. Hand checks owed: the menu, prompt and clipboard flows were not tried in the running app, and on Windows and Linux the in-window menu bar was only compiled. Next is wave 4: 211 (top bar, status bar and empty state), then 212 (board screenshots in CI), then 213 (docs) and 214 (measure and release dry run).
 
 ### v0.5.0 (released 2026-11-21)
 
@@ -34,6 +29,13 @@ Spec: `docs/plan/specs/2026-11-19-wisp-0-5-0.md` (history evidence, TLS/private 
 Task 199 (JSON assertion numbers compare by value, so `1` equals `1.0`; strings against numbers stay type-strict) is recorded (PR #162). It resolves the numeric-equality residual on task 194 and amended the 0.3.0 spec at `:186` (user decision, 2026-11-20).
 
 **Workflow note:** `.claude/scripts/wt-new.sh` and `wt-list.sh` do not exist in this checkout, and the task files cite macOS `CARGO_TARGET_DIR` paths. Implementers used `git worktree add` and local target dirs; `/verify` on the Linux host cannot run `wisp-app` (no system fontconfig), so the full workspace suite runs only in CI.
+
+### Follow-ups from task 209 (menu bar and commands; not scheduled)
+- [P3] Alt/F10 opening of the in-window menu bar on Windows and Linux, once gpui-component exposes a way to select a menu (`set_selected_index` is private in 0.8.1).
+- [P3] f-k66v: the AC5 masked-secret test runs only under suite-and-lint, not under the root-tests check.
+- [P3] The rig task's title and body still say "Send asks first".
+- [P3] If 209's contract is ever amended again, rewrite the retired task file as one contract; it has three amendment blocks.
+- [P3] The leftover `#[allow(dead_code)] // consumed by task 209` on `body_editor` in `crates/app/src/ui/request/mod.rs` can go.
 
 ### Follow-ups from task 200 (design tokens and buttons; not scheduled)
 - [P3] 172-1: `parse_hex` accepts a leading `+` (`#+abcde`) instead of falling back to the default.

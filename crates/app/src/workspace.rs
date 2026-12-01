@@ -2291,6 +2291,34 @@ impl Workspace {
         )
     }
 
+    /// The curl command for `tab`'s request, built from the prepared request Send uses. Without
+    /// `reveal`, the environment's secret values and credential fields are masked.
+    pub fn curl_text(
+        &self,
+        tab: &Entity<RequestTab>,
+        reveal: bool,
+        cx: &gpui::App,
+    ) -> Result<String, ResolveError> {
+        let t = tab.read(cx);
+        let c = self.collection_of(tab);
+        let plan = prepare(
+            &SendInput {
+                draft: &t.draft,
+                tab_path: t.path.as_deref(),
+                origin: t.from_history.as_ref(),
+                tree: c.map(|c| &c.tree),
+                empty_defaults: &self.empty_defaults,
+                env: c.and_then(|c| c.active_env.as_ref()),
+            },
+            &mut wisp_core::resolve::Fresh,
+        )?;
+        let secrets: Vec<&str> = c
+            .and_then(|c| c.active_env.as_ref())
+            .map(|e| e.secrets.iter().map(|v| v.value.as_str()).collect())
+            .unwrap_or_default();
+        Ok(wisp_core::curl::to_curl(&plan.prepared, &secrets, reveal))
+    }
+
     /// Which history records apply to `tab`.
     #[allow(dead_code)] // seam: read by tasks 140/141/143/147
     pub fn history_scope(&self, tab: &Entity<RequestTab>, cx: &gpui::App) -> HistoryScope {
@@ -6851,5 +6879,33 @@ f+i1mjR701R2
         let form = Body::Form(vec![wisp_core::request::KeyValue::default()]);
         assert_eq!(inline_sidecar_body(form.clone()), form);
         assert_eq!(inline_sidecar_body(Body::None), Body::None);
+    }
+
+    #[gpui::test]
+    fn curl_text_masks_the_environment_secret_unless_revealed(cx: &mut TestAppContext) {
+        let fx = fixture(cx);
+        fx.store
+            .set(
+                &secret_account(&CollectionId::parse(ID).unwrap(), "dev", "token"),
+                &SecretValue::new("KNOWN-SECRET-VALUE"),
+            )
+            .unwrap();
+        open(&fx, cx);
+        switch(&fx, "dev", cx);
+        let (tab, _) = open_tab(&fx, cx);
+        tab.update(cx, |t, cx| {
+            t.edit(|r| r.url = "http://example.test/x?k={{token}}".into(), cx)
+        });
+        let masked = fx
+            .ws
+            .read_with(cx, |w, cx| w.curl_text(&tab, false, cx))
+            .unwrap();
+        assert!(!masked.contains("KNOWN-SECRET-VALUE"), "{masked}");
+        assert!(masked.contains("<secret>"), "{masked}");
+        let shown = fx
+            .ws
+            .read_with(cx, |w, cx| w.curl_text(&tab, true, cx))
+            .unwrap();
+        assert!(shown.contains("KNOWN-SECRET-VALUE"), "{shown}");
     }
 }

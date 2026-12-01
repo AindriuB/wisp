@@ -10,6 +10,7 @@ mod actions;
 mod cookies;
 mod draft;
 mod highlight;
+mod menu;
 mod pager;
 mod palette;
 mod pretty;
@@ -144,20 +145,11 @@ fn request_quit(ws: &Entity<Workspace>, window: &mut Window, cx: &mut gpui::App)
     }
 }
 
-/// Menus: macOS only. GPUI 0.3.10 has no About item (no `OsAction` or
-/// selector for it), so the app menu holds Services, Hide, Show All and Quit.
+/// The native menu bar, built from the shared model. GPUI 0.3.10 has no About item (no
+/// `OsAction` or selector for it). The window re-installs the menus when their state changes.
 #[cfg(target_os = "macos")]
 fn install_menus(cx: &mut gpui::App) {
-    use gpui::{Menu, MenuItem, SystemMenuType};
-    cx.set_menus(vec![Menu::new("Wisp").items([
-        MenuItem::os_submenu("Services", SystemMenuType::Services),
-        MenuItem::separator(),
-        MenuItem::action("Hide Wisp", actions::HideApp),
-        MenuItem::action("Hide Others", actions::HideOthers),
-        MenuItem::action("Show All", actions::ShowAll),
-        MenuItem::separator(),
-        MenuItem::action("Quit Wisp", actions::Quit),
-    ])]);
+    cx.set_menus(menu::build(&menu::MenuState::default()));
 }
 
 fn main() {

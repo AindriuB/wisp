@@ -1171,6 +1171,30 @@ fn store_actions_wait_while_a_save_runs(cx: &mut TestAppContext) {
     assert!(dev.contains("keychain"), "the store did not move: {dev}");
 }
 
+/// AC10: a store move from the menu or palette (the root's `move_secrets`) is refused while a
+/// Save is in flight, exactly like the view's own buttons.
+#[gpui::test]
+fn a_store_move_from_the_menu_waits_while_a_save_runs(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    let ws = fx.ws.clone();
+    let (root_view, cx) = cx.add_window_view(|window, cx| WorkspaceView::new(ws, window, cx));
+    root_view.update_in(cx, |r, window, cx| r.open_variables(None, window, cx));
+    let v = root_view.read_with(cx, |r, _| r.variables_view()).unwrap();
+    v.update(cx, |v, cx| {
+        v.hold(vec![edit("a", "1", false, Place::Collection)], cx);
+        v.save(cx);
+        assert!(v.saving);
+    });
+    root_view.update_in(cx, |r, window, cx| r.move_secrets(false, window, cx));
+    assert_eq!(
+        v.read_with(cx, |v, _| v.message().map(str::to_string)),
+        Some("Wait for the save to finish".to_string())
+    );
+    cx.run_until_parked();
+    let dev = read(&fx, "environments/dev.toml");
+    assert!(dev.contains("keychain"), "the store did not move: {dev}");
+}
+
 /// f-zgw8: a request variable that a folder also sets cannot be made secret.
 #[gpui::test]
 fn a_request_variable_shadowed_by_a_folder_cannot_be_made_secret(cx: &mut TestAppContext) {

@@ -32,3 +32,6 @@ per wave and any task over about 250 KB is named for its HISTORY justification.
 
 ## Out of scope
 - Any size cut (no gate in 0.6.0); changing budgets or the measure scripts.
+
+## Outcome
+Merged at 8d5be8b (verified, reviewer APPROVE). `scripts/measure/results/v0.6.0-wave-2-size.json` records measure run 46743870383 on main with 204, 205, 206, 207 and 215 merged. Windows GUI is 16,211,968 B, +374,784 B over wave 1 and +388,096 B over 0.5.0; CLI sizes did not change. No per-task attribution was possible (no measure run between the merges); see review note f-h4tk in HISTORY.
