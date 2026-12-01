@@ -90,6 +90,7 @@ mod tests {
         ChevronLeft,
         ChevronRight,
         Close,
+        Settings,
         Copy,
         ExternalLink,
         Eye,
