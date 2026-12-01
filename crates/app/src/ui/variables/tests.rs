@@ -883,3 +883,49 @@ fn a_reopened_rename_carries_on(cx: &mut TestAppContext) {
     assert!(vars.iter().all(|v| v.name != "region"), "{vars:?}");
     assert!(stored(&fx, "dev", "zone").is_none());
 }
+
+// ---- past the round cap ----
+
+/// f-hfsv: "Remove from dev" on a name the request also sets removes it from dev, as a plain
+/// variable and as a secret, and leaves the request's own value.
+#[gpui::test]
+fn remove_from_env_removes_the_environment_layer(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    fx.tab.update(cx, |t, cx| {
+        t.edit(
+            |d| {
+                d.vars.push(Var {
+                    name: "host".into(),
+                    value: "req-host".into(),
+                });
+                d.vars.push(Var {
+                    name: "token".into(),
+                    value: "req-token".into(),
+                });
+            },
+            cx,
+        )
+    });
+    let (v, cx) = &mut view(&fx, cx);
+    v.update_in(cx, |v, window, cx| {
+        for name in ["host", "token"] {
+            v.open_editor(Some(name.into()), window, cx);
+            assert_eq!(v.editor.as_ref().unwrap().place, Place::Request);
+            v.remove_from_env(window, cx);
+        }
+        assert_eq!(v.pending().len(), 2);
+        v.save(cx);
+    });
+    cx.run_until_parked();
+    assert!(!read(&fx, "environments/dev.toml").contains("env-host"));
+    assert!(stored(&fx, "dev", "token").is_none());
+    let vars = fx.tab.read_with(cx, |t, _| t.draft.vars.clone());
+    assert!(
+        vars.iter()
+            .any(|v| v.name == "host" && v.value == "req-host")
+    );
+    assert!(
+        vars.iter()
+            .any(|v| v.name == "token" && v.value == "req-token")
+    );
+}

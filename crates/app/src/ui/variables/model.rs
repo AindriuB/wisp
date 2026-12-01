@@ -920,6 +920,22 @@ impl Form {
         self.plain_confirmed = true;
     }
 
+    /// The removal of `name` from the environment: its secret if the environment keeps one,
+    /// else its variable. Never a request removal, whatever place the panel shows.
+    pub fn env_removal(&self, name: String, has_env: bool) -> Result<Edit, &'static str> {
+        let edit = Edit {
+            name,
+            value: SecretValue::new(String::new()),
+            secret: self.existing.env_secret,
+            place: Place::Environment,
+            delete: true,
+            rename_from: None,
+        }
+        .normalised();
+        edit.validate(has_env)?;
+        Ok(edit)
+    }
+
     /// The pending edit for the panel as it stands, or why there is none.
     pub fn edit(
         &self,

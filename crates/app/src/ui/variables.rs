@@ -542,6 +542,22 @@ impl VariablesView {
 
     /// Turn the edit panel into a pending edit (or a pending removal).
     pub fn apply_editor(&mut self, delete: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_editor(delete, false, window, cx);
+    }
+
+    /// "Remove from <env>": remove the name from the environment, whatever layer the panel
+    /// edits. A request variable of the same name stays.
+    pub fn remove_from_env(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_editor(true, true, window, cx);
+    }
+
+    fn commit_editor(
+        &mut self,
+        delete: bool,
+        from_env: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(ed) = self.editor.clone() else {
             return;
         };
@@ -562,10 +578,19 @@ impl VariablesView {
         } else {
             SecretValue::new(self.value_input.read(cx).value().to_string())
         };
-        let edit = match ed
-            .form
-            .edit(self.editor_name(&ed, cx), value, delete, snap.env.is_some())
-        {
+        let has_env = snap.env.is_some();
+        let built = if from_env {
+            let name = ed
+                .name
+                .clone()
+                .or_else(|| ed.rename_from.clone())
+                .unwrap_or_else(|| self.editor_name(&ed, cx));
+            ed.form.env_removal(name, has_env)
+        } else {
+            ed.form
+                .edit(self.editor_name(&ed, cx), value, delete, has_env)
+        };
+        let edit = match built {
             Ok(e) => e,
             Err(e) => {
                 self.message = Some(e.into());
@@ -1020,7 +1045,7 @@ impl VariablesView {
                     format!("Remove from {env}"),
                     ButtonSize::Small,
                 )
-                .on_click(cx.listener(|this, _, window, cx| this.apply_editor(true, window, cx))),
+                .on_click(cx.listener(|this, _, window, cx| this.remove_from_env(window, cx))),
             );
         }
         buttons = buttons.child(
