@@ -123,21 +123,19 @@ pub(crate) fn missing_values(listing: &VarListing) -> Vec<String> {
 
 /// The prompt text for a send with missing values.
 pub(crate) fn send_ask_text(missing: &[String]) -> String {
-    format!("No value for: {}. Send anyway?", missing.join(", "))
+    format!("No value for: {}", missing.join(", "))
 }
 
-/// What the three buttons of the missing-values prompt do.
+/// What the two buttons of the missing-values prompt do. Nothing is sent either way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MissingAnswer {
-    Send,
     Cancel,
     OpenVariables,
 }
 
 pub(crate) fn missing_answer(pressed: Option<usize>) -> MissingAnswer {
     match pressed {
-        Some(0) => MissingAnswer::Send,
-        Some(2) => MissingAnswer::OpenVariables,
+        Some(0) => MissingAnswer::OpenVariables,
         _ => MissingAnswer::Cancel,
     }
 }
@@ -548,23 +546,14 @@ impl WorkspaceView {
         }
         let first = missing.first().cloned();
         self.ask(
-            ("Send with missing values?", &send_ask_text(&missing)),
-            &["Send", "Cancel", "Open Variables"],
+            ("Cannot send yet", &send_ask_text(&missing)),
+            &["Open Variables", "Cancel"],
             true,
             window,
             cx,
             move |this, pressed, window, cx| match missing_answer(pressed) {
                 MissingAnswer::Cancel => {}
                 MissingAnswer::OpenVariables => this.open_variables(first, window, cx),
-                MissingAnswer::Send => {
-                    // The guard decides on the tab that is active now.
-                    let now = active_guard_state(this.workspace.read(cx));
-                    if let Some((active, target, guarded)) = now
-                        && active == tab
-                    {
-                        this.send_guarded(active, target, guarded, window, cx);
-                    }
-                }
             },
         );
     }
@@ -1031,7 +1020,7 @@ impl WorkspaceView {
     }
 
     /// Save, then close the tab only when the save worked.
-    fn on_save_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_save_and_close(&mut self, cx: &mut Context<Self>) {
         let Some(tab) = self.workspace.read(cx).active_tab() else {
             return;
         };
@@ -1042,7 +1031,6 @@ impl WorkspaceView {
                 .update(cx, |w, cx| w.close_tab_entity(&tab, cx)),
             Err(e) => self.notice(format!("Save failed: {e:#}"), cx),
         }
-        let _ = window;
     }
 
     fn select_env_at(&mut self, ix: usize, cx: &mut Context<Self>) {
@@ -1534,8 +1522,8 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|this, _: &DeleteRequest, window, cx| {
                 this.on_delete_request(window, cx);
             }))
-            .on_action(cx.listener(|this, _: &SaveAndClose, window, cx| {
-                this.on_save_and_close(window, cx);
+            .on_action(cx.listener(|this, _: &SaveAndClose, _, cx| {
+                this.on_save_and_close(cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
                 this.sidebar_shown = !this.sidebar_shown;
@@ -1681,8 +1669,8 @@ mod tests {
         };
         let m = missing_values(&l);
         assert_eq!(m, ["a", "c"]);
-        assert_eq!(send_ask_text(&m), "No value for: a, c. Send anyway?");
-        assert_eq!(send_ask_text(&m[..1]), "No value for: a. Send anyway?");
+        assert_eq!(send_ask_text(&m), "No value for: a, c");
+        assert_eq!(send_ask_text(&m[..1]), "No value for: a");
     }
 
     #[test]
@@ -1704,10 +1692,10 @@ mod tests {
     }
 
     #[test]
-    fn send_ask_buttons_map_to_send_cancel_and_open_variables() {
-        assert_eq!(missing_answer(Some(0)), MissingAnswer::Send);
+    fn send_ask_buttons_map_to_open_variables_and_cancel_only() {
+        assert_eq!(missing_answer(Some(0)), MissingAnswer::OpenVariables);
         assert_eq!(missing_answer(Some(1)), MissingAnswer::Cancel);
-        assert_eq!(missing_answer(Some(2)), MissingAnswer::OpenVariables);
+        assert_eq!(missing_answer(Some(2)), MissingAnswer::Cancel);
         assert_eq!(missing_answer(None), MissingAnswer::Cancel);
     }
 }
