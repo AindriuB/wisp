@@ -467,6 +467,70 @@ mod tests {
         }
     }
 
+    /// AC4: walk the menus `set_menus` and `AppMenuBar` render (not the model's own list). An
+    /// action item is exempt only if it is an Edit clipboard item, an environment row or an
+    /// OS-standard item; every other one must be a palette command's action.
+    #[test]
+    fn every_rendered_action_item_is_a_palette_command_or_exempt() {
+        use gpui::Action;
+        use gpui_component::input as i;
+        fn walk(items: &[MenuItem], out: &mut Vec<&'static str>) {
+            for it in items {
+                match it {
+                    MenuItem::Action { action, .. } => out.push(action.name()),
+                    MenuItem::Submenu(m) => walk(&m.items, out),
+                    _ => {}
+                }
+            }
+        }
+        let state = MenuState {
+            environments: (1..=3).map(|n| format!("e{n}")).collect(),
+            has_collection: true,
+            has_tab: true,
+            can_share: true,
+            ..MenuState::default()
+        };
+        let mut names = Vec::new();
+        for m in build(&state) {
+            walk(&m.items, &mut names);
+        }
+        assert!(names.len() > CommandId::ALL.len() / 2, "walked too little");
+        let mut exempt: Vec<&'static str> = vec![
+            i::Undo.name(),
+            i::Redo.name(),
+            i::Cut.name(),
+            i::Copy.name(),
+            i::Paste.name(),
+            Quit.name(),
+            actions::SwitchEnvironment.name(),
+        ];
+        #[cfg(target_os = "macos")]
+        exempt.extend([
+            actions::HideApp.name(),
+            actions::HideOthers.name(),
+            actions::ShowAll.name(),
+        ]);
+        exempt.extend(
+            (0..9)
+                .filter_map(actions::select_env_action)
+                .map(|a| a.name()),
+        );
+        let palette: Vec<&'static str> = CommandId::ALL
+            .iter()
+            .map(|id| action_for(*id).name())
+            .collect();
+        for n in &names {
+            assert!(
+                palette.contains(n) || exempt.contains(n),
+                "{n} is a menu item with no CommandId"
+            );
+        }
+        // Every command is rendered.
+        for (id, n) in CommandId::ALL.iter().zip(&palette) {
+            assert!(names.contains(n), "{id:?} is not in the rendered menus");
+        }
+    }
+
     #[test]
     fn every_menu_command_is_in_the_palette() {
         for id in commands(&model()) {

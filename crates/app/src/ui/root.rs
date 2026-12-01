@@ -1060,14 +1060,25 @@ impl WorkspaceView {
         }
     }
 
-    fn move_secrets(&mut self, to_keychain: bool, cx: &mut Context<Self>) {
+    /// A store move from the menu or palette goes through the Variables view's Save-guarded
+    /// `env_action`, opening the view first when it is closed.
+    pub(crate) fn move_secrets(
+        &mut self,
+        to_keychain: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let action = if to_keychain {
             EnvAction::MoveToKeychain
         } else {
             EnvAction::MoveToFile { allow_drop: false }
         };
-        self.workspace
-            .update(cx, |w, cx| w.request_env_action(action, cx));
+        if self.variables.is_none() {
+            self.open_variables(None, window, cx);
+        }
+        if let Some((view, _)) = &self.variables {
+            view.update(cx, |v, cx| v.env_action(action, cx));
+        }
     }
 
     /// What the menus show now.
@@ -1539,8 +1550,14 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|this, _: &ThemeDark, window, cx| {
                 this.set_theme(ThemeMode::Dark, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &SecretsKeychain, _, cx| this.move_secrets(true, cx)))
-            .on_action(cx.listener(|this, _: &SecretsFile, _, cx| this.move_secrets(false, cx)))
+            .on_action(cx.listener(|this, _: &SecretsKeychain, window, cx| {
+                this.move_secrets(true, window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &SecretsFile, window, cx| {
+                    this.move_secrets(false, window, cx)
+                }),
+            )
             .on_action(cx.listener(|this, _: &SelectEnv1, _, cx| this.select_env_at(0, cx)))
             .on_action(cx.listener(|this, _: &SelectEnv2, _, cx| this.select_env_at(1, cx)))
             .on_action(cx.listener(|this, _: &SelectEnv3, _, cx| this.select_env_at(2, cx)))
