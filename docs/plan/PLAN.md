@@ -20,12 +20,7 @@ than no plan.
 
 ### v0.6.0 (spec agreed 2026-11-21)
 
-Spec: `docs/plan/specs/2026-11-21-wisp-0-6-0.md` (lean-up and polish: visual language, body rendering and highlighting, resolved-URL preview, one Variables view, menu bar, first-run state). The user accepted all recommendations for Q1-Q9, including keeping the resolver's variable precedence. Tasks 200-214 are planned in six waves (`docs/plan/tasks/`). Wave 1 is merged: 200 (design tokens and buttons, PR #172), 201 (GPUI spike, done: outcome in the spec), 202 (core variable listing, PR #173) and 203 (copy-as-curl core, PR #174), main at 343723e. Wave 2: 206 (variables view, PR #182) and 215 (Variables save lifetime, PR #183) are merged, main at 3977131; 204 (PR #179), 205 (PR #181), 207 (PR #180) and 208 (PR #177) are also merged and are recorded separately. Next is wave 3: 209 (menu bar and commands) and 210 (measure wave 2); read the pre-wave fixes for 212 and 205 below first.
-
-### Fix before their waves start (from the PR #171 review)
-- [P3] 171-1: task 212 says `WISP_SCREEN` with 4 boards, but the spec's spike outcome says `WISP_SCENE` with 5 scenes. Align the task with the spec before 212 starts.
-- [P3] 171-2: task 205's AC4 must require an `ActivateToken` key binding, with a test (the spike found none by default).
-- [P3] 171-3: task 212's hook-inert check regex should require at least 3 tests.
+Spec: `docs/plan/specs/2026-11-21-wisp-0-6-0.md` (lean-up and polish: visual language, body rendering and highlighting, resolved-URL preview, one Variables view, menu bar, first-run state). The user accepted all recommendations for Q1-Q9, including keeping the resolver's variable precedence. Tasks 200-214 are planned in six waves (`docs/plan/tasks/`). Wave 1 is merged: 200 (design tokens and buttons, PR #172), 201 (GPUI spike, done: outcome in the spec), 202 (core variable listing, PR #173) and 203 (copy-as-curl core, PR #174), main at 343723e. Wave 2 is merged: 204 (PR #179), 205 (PR #181), 206 (variables view, PR #182, with its fixes in 215, PR #183), 207 (PR #180) and 208 (PR #177); task 210 (measure wave 2) is recorded. The 201 spike is dropped in rig (research only, outcome in the spec). Task 209 (menu bar and commands) is stopped for a spec amendment, decided by the user 2026-12-01: Secrets storage goes through the Variables Save guard, AC3 is Tab access with Alt/F10 deferred, AC4 exempts the OS items, and the sidebar Owns is widened. A planner is writing that amendment on `record/0-6-0-209-amendment`. Next: the 209 re-implementation, then 211 and 212.
 
 ### v0.5.0 (released 2026-11-21)
 
