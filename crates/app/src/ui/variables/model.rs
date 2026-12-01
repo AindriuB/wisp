@@ -132,6 +132,11 @@ impl Snapshot {
         let mut ex = existing(self.env.as_ref(), name);
         ex.env_secret |= self.unresolved.iter().any(|n| n == name);
         ex.request_var = self.request.vars.iter().any(|v| v.name == name);
+        ex.shadowed = self
+            .folders
+            .iter()
+            .any(|f| f.defaults.vars.iter().any(|v| v.name == name))
+            || self.collection.vars.iter().any(|v| v.name == name);
         ex
     }
 }
@@ -463,6 +468,8 @@ pub struct Existing {
     pub env_secret: bool,
     /// The request itself sets the name.
     pub request_var: bool,
+    /// A folder in the chain or the collection also sets the name.
+    pub shadowed: bool,
 }
 
 pub fn existing(env: Option<&Environment>, name: &str) -> Existing {
@@ -470,6 +477,7 @@ pub fn existing(env: Option<&Environment>, name: &str) -> Existing {
         env_var: e.vars.iter().any(|v| v.name == name),
         env_secret: e.secrets.iter().any(|v| v.name == name),
         request_var: false,
+        shadowed: false,
     })
 }
 
@@ -634,6 +642,8 @@ pub struct RunResult {
     pub saved: usize,
     /// The edit that failed and why; nothing after it ran.
     pub error: Option<(String, String)>,
+    /// Indices of the edits that wrote request-variable ops (to the tab draft, not to disk).
+    pub request_edits: Vec<usize>,
 }
 
 /// Run every edit's plan in order and stop at the first failure. Which environment layers hold
@@ -653,22 +663,35 @@ pub fn run_edits(
     });
     secrets.extend(unresolved.iter().cloned());
     let mut reqs: Vec<String> = request.iter().map(|v| v.name.clone()).collect();
+    let mut request_edits = Vec::new();
     for (i, edit) in edits.iter().enumerate() {
         let name = edit.name.trim();
         let ex = Existing {
             env_var: vars.iter().any(|n| n == name),
             env_secret: secrets.iter().any(|n| n == name),
             request_var: reqs.iter().any(|n| n == name),
+            shadowed: false,
         };
         // Checked again against the state Save sees: an earlier edit may have taken the name.
         if edit.rename_clash(&reqs) {
             return RunResult {
                 saved: i,
                 error: Some((name.to_string(), RENAME_TAKEN.to_string())),
+                request_edits,
             };
         }
         let ops = plan(edit, &ex);
         let applied = apply(&ops, b);
+        if ops[..applied.done].iter().any(|op| {
+            matches!(
+                op,
+                Op::SetRequestVar { .. }
+                    | Op::RemoveRequestVar { .. }
+                    | Op::RenameRequestVar { .. }
+            )
+        }) {
+            request_edits.push(i);
+        }
         for op in &ops[..applied.done] {
             match op {
                 Op::SetSecret { name, .. } => secrets.push(name.clone()),
@@ -688,12 +711,14 @@ pub fn run_edits(
             return RunResult {
                 saved: i,
                 error: Some((name.to_string(), e)),
+                request_edits,
             };
         }
     }
     RunResult {
         saved: edits.len(),
         error: None,
+        request_edits,
     }
 }
 
@@ -733,6 +758,9 @@ pub fn secret_lock(source: Option<&VarSource>) -> Option<&'static str> {
 pub fn touches_env(edit: &Edit) -> bool {
     edit.secret || (edit.delete && edit.place != Place::Request) || edit.place == Place::Environment
 }
+
+/// Why Secret is off for a request variable whose name a folder or the collection also sets.
+pub const SHADOWED_SECRET_NOTE: &str = "A folder or the collection also sets this name: a secret here would change what other requests use, so it stays a plain request variable";
 
 /// Why a renamed variable cannot be secret or live elsewhere.
 pub const RENAME_NOTE: &str =
@@ -857,6 +885,32 @@ pub fn merge_pending(pending: &mut Vec<Edit>, edit: Edit) {
     pending.push(edit);
 }
 
+/// The layer an edit writes, in words for a note.
+fn layer_name(edit: &Edit) -> &'static str {
+    match edit.place {
+        Place::Environment => "the environment",
+        Place::Request => "the request",
+        Place::Folder(_) => "a folder",
+        Place::Collection => "the collection",
+    }
+}
+
+/// Add a removal, or say why not. A removal never replaces a pending edit for the same name
+/// that targets another layer: the pending edit would be lost without a word.
+pub fn merge_removal(pending: &mut Vec<Edit>, edit: Edit) -> Result<(), String> {
+    if let Some(old) = pending.iter().find(|e| e.key() == edit.key())
+        && old.place != edit.place
+    {
+        return Err(format!(
+            "{} already has an unsaved change for {}: save or discard it first",
+            edit.key(),
+            layer_name(old)
+        ));
+    }
+    merge_pending(pending, edit);
+    Ok(())
+}
+
 /// The edit panel's choices. Every change goes through [`Form::settle`], the one rule that
 /// decides what may be checked, so the panel can never hold a combination Save would misplace.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -868,6 +922,8 @@ pub struct Form {
     pub existing: Existing,
     /// The saved winner lives in a folder or the collection.
     pub shared: bool,
+    /// The saved winner is a request variable and a folder or the collection sets the name too.
+    pub shadowed: bool,
     /// Renaming this request variable.
     pub rename_from: Option<String>,
     /// Why Secret cannot be checked, if it cannot. Derived by `settle`.
@@ -891,6 +947,7 @@ impl Form {
             was_secret,
             existing,
             shared: secret_lock(winner).is_some(),
+            shadowed: existing.shadowed && matches!(winner, Some(VarSource::Request)),
             rename_from,
             secret_lock: None,
         };
@@ -906,6 +963,8 @@ impl Form {
             Some(RENAME_NOTE)
         } else if self.shared {
             Some(SHARED_SECRET_NOTE)
+        } else if self.shadowed {
+            Some(SHADOWED_SECRET_NOTE)
         } else {
             None
         };
@@ -968,7 +1027,8 @@ impl Form {
 
     /// The pending edit for the panel as it stands: `None` when nothing changes, or why there
     /// is none. A stored secret is never loaded into the panel, so its empty input means "keep
-    /// it", and replacing it with a plain value needs that value typed.
+    /// it", and replacing it with a plain value, in any place (environment, request, folder or
+    /// collection), needs that value typed.
     pub fn edit(
         &self,
         name: String,
@@ -985,9 +1045,7 @@ impl Form {
             if self.secret {
                 return Ok(None);
             }
-            if self.place == Place::Environment {
-                return Err(TYPE_PLAIN_VALUE);
-            }
+            return Err(TYPE_PLAIN_VALUE);
         }
         if let Some(why) = self.secret_lock.filter(|_| self.secret) {
             return Err(why);
@@ -1666,5 +1724,111 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+        // f-j9pj: the same in every place.
+        for place in [Place::Request, Place::Folder(0), Place::Collection] {
+            f.set_place(place);
+            f.confirm_plain();
+            assert_eq!(
+                f.edit("k".into(), empty(), false, true, &[]),
+                Err(TYPE_PLAIN_VALUE),
+                "{place:?}"
+            );
+        }
+    }
+
+    /// f-zgw8: a request variable whose name a folder or the collection also sets cannot be
+    /// made secret, and the note never says the collection beats the environment.
+    #[test]
+    fn secret_is_locked_when_a_folder_or_collection_sets_the_name() {
+        let mut s = snapshot();
+        s.request.vars.push(var("host", "r"));
+        // Folder and collection both set `host`.
+        assert!(s.existing("host").shadowed);
+        // Only the collection sets `spare`.
+        s.request.vars.push(var("spare", "r"));
+        assert!(s.existing("spare").shadowed);
+        s.request.vars.push(var("solo", "r"));
+        assert!(!s.existing("solo").shadowed);
+        for name in ["host", "spare"] {
+            let mut f = Form::open(
+                false,
+                Place::Request,
+                false,
+                s.existing(name),
+                Some(&VarSource::Request),
+                None,
+            );
+            f.set_secret(true);
+            assert!(!f.secret, "{name}");
+            assert_eq!(f.secret_lock, Some(SHADOWED_SECRET_NOTE));
+        }
+        let mut f = Form::open(
+            false,
+            Place::Request,
+            false,
+            s.existing("solo"),
+            Some(&VarSource::Request),
+            None,
+        );
+        f.set_secret(true);
+        assert!(f.secret);
+        assert!(!SHADOWED_SECRET_NOTE.contains("wins") && !SHADOWED_SECRET_NOTE.contains("beats"));
+    }
+
+    /// f-nq6w: a removal never replaces a pending edit for another layer, in either order.
+    #[test]
+    fn a_removal_for_another_layer_never_replaces_a_pending_edit() {
+        let set_req = Edit {
+            name: "k".into(),
+            value: SecretValue::new("v"),
+            secret: false,
+            place: Place::Request,
+            delete: false,
+            rename_from: None,
+        };
+        let remove_env = Edit {
+            name: "k".into(),
+            value: SecretValue::new(""),
+            secret: false,
+            place: Place::Environment,
+            delete: true,
+            rename_from: None,
+        };
+        let mut p = vec![set_req.clone()];
+        let e = merge_removal(&mut p, remove_env.clone()).unwrap_err();
+        assert!(
+            e.contains("k already has an unsaved change for the request"),
+            "{e}"
+        );
+        assert_eq!(p, vec![set_req.clone()]);
+        let mut p = vec![remove_env.clone()];
+        let remove_req = Edit {
+            place: Place::Request,
+            ..remove_env.clone()
+        };
+        let e = merge_removal(&mut p, remove_req.clone()).unwrap_err();
+        assert!(e.contains("the environment"), "{e}");
+        assert_eq!(p, vec![remove_env.clone()]);
+        // The same layer replaces; a panel Apply still replaces whatever is there.
+        let mut p = vec![set_req.clone()];
+        merge_removal(&mut p, remove_req.clone()).unwrap();
+        assert_eq!(p, vec![remove_req]);
+        let mut p = vec![set_req];
+        merge_pending(&mut p, remove_env.clone());
+        assert_eq!(p, vec![remove_env]);
+    }
+
+    /// f-ncnw: the run says which edits wrote request ops.
+    #[test]
+    fn run_edits_reports_which_edits_wrote_request_ops() {
+        let edits = [
+            edit(false, Place::Collection),
+            edit(false, Place::Request),
+            edit(false, Place::Collection),
+        ];
+        let mut log = Log::default();
+        let r = run_edits(&edits, None, &[], &[], &mut log);
+        assert_eq!(r.saved, 3);
+        assert_eq!(r.request_edits, vec![1]);
     }
 }

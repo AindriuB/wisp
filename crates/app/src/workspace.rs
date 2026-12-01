@@ -1009,6 +1009,8 @@ pub struct Workspace {
     empty_defaults: CollectionDefaults,
     /// True while a discard prompt is waiting for an answer.
     pub prompt_up: bool,
+    /// How many Variables edits are pending in the open Variables view; quitting asks first.
+    pending_variables: usize,
     stores: vault::SharedStores,
     /// Workspace-wide, never reused: an environment load result carries the value it was given,
     /// so a late result for a closed collection cannot land on a reopened one.
@@ -1193,6 +1195,15 @@ impl Workspace {
         self.collections.iter().position(|c| c.tree.root == root)
     }
 
+    /// The number of pending Variables edits, set by the Variables view on every change.
+    pub fn pending_variables(&self) -> usize {
+        self.pending_variables
+    }
+
+    pub fn set_pending_variables(&mut self, n: usize) {
+        self.pending_variables = n;
+    }
+
     /// True when any tab, in any collection, holds unsaved changes.
     pub fn any_dirty(&self, cx: &gpui::App) -> bool {
         self.all_tabs().any(|t| t.read(cx).is_dirty())
@@ -1304,6 +1315,7 @@ impl Workspace {
             autosend: None,
             empty_defaults: CollectionDefaults::default(),
             prompt_up: false,
+            pending_variables: 0,
             stores,
             env_gen_counter: 0,
             refresh_store,

@@ -558,6 +558,43 @@ pub fn save_environment_locked(
     save_unlocked(root, env, &dir)
 }
 
+/// Save only the plain `[vars]` of an environment, under the per-environment
+/// lock, and only while `<env>.toml` is in store mode. Refuses a file-mode (or
+/// unreadable-mode) environment with an error, because there a vars-only save
+/// would be read as the full set. Never reads or writes the secrets file;
+/// `secrets` and `secret_names` are kept verbatim.
+pub fn save_plain_vars_locked(
+    root: &Path,
+    name: &str,
+    vars: &[wisp_core::request::Var],
+    ctx: &crate::vault::VaultCtx,
+) -> Result<(), StorageError> {
+    check_name(root, name)?;
+    let pp = plain_path(root, name);
+    let _l = crate::vault_binding::env_lock(&ctx.data, &pp)?;
+    if !check_plain_file(&pp)? {
+        return Err(StorageError::Invalid {
+            path: pp,
+            key: "secrets".into(),
+            message: "environment is not in store mode".into(),
+        });
+    }
+    let doc = codec::parse(&pp, &fs::read_to_string(&pp)?)?;
+    if !matches!(
+        crate::vault::read_mode(&doc, &pp),
+        Ok(crate::vault::Mode::Store(_))
+    ) {
+        return Err(StorageError::Invalid {
+            path: pp,
+            key: "secrets".into(),
+            message: "environment is not in store mode".into(),
+        });
+    }
+    fs::atomic_write(&pp, render_doc(doc, vars)?.as_bytes())?;
+    tracing::debug!(environment = %name, "saved environment (plain vars only)");
+    Ok(())
+}
+
 fn save_unlocked(root: &Path, env: &Environment, dir: &Path) -> Result<(), StorageError> {
     let pp = plain_path(root, &env.name);
     let mut plain_doc = None;
@@ -883,6 +920,42 @@ mod tests {
 
     fn read(root: &Path, file: &str) -> String {
         std::fs::read_to_string(root.join(DIR).join(file)).unwrap()
+    }
+
+    #[test]
+    fn a_plain_only_save_refuses_a_file_mode_environment() {
+        let t = tempfile::tempdir().unwrap();
+        let data = crate::data_dir::DataDir::at(tempfile::tempdir().unwrap().keep());
+        let ctx = crate::vault::VaultCtx::new(data);
+        write(t.path(), "dev.toml", "[vars]\nhost = \"a\"\n");
+        write(
+            t.path(),
+            "dev.secrets.toml",
+            "[vars]\nA = \"1\"\nB = \"2\"\n",
+        );
+        let before = read(t.path(), "dev.secrets.toml");
+        let r = save_plain_vars_locked(t.path(), "dev", &[var("host", "b")], &ctx);
+        assert!(r.is_err());
+        assert_eq!(read(t.path(), "dev.secrets.toml"), before);
+        assert!(read(t.path(), "dev.toml").contains("\"a\""));
+    }
+
+    #[test]
+    fn a_plain_only_save_keeps_secret_names_in_store_mode() {
+        let t = tempfile::tempdir().unwrap();
+        let data = crate::data_dir::DataDir::at(tempfile::tempdir().unwrap().keep());
+        let ctx = crate::vault::VaultCtx::new(data);
+        write(
+            t.path(),
+            "dev.toml",
+            "secrets = \"keychain\"\nsecret_names = [\"A\", \"B\"]\n[vars]\nhost = \"a\"\n",
+        );
+        save_plain_vars_locked(t.path(), "dev", &[var("host", "b")], &ctx).unwrap();
+        let text = read(t.path(), "dev.toml");
+        assert!(text.contains("keychain"));
+        assert!(text.contains("\"A\"") && text.contains("\"B\""));
+        assert!(text.contains("\"b\""));
+        assert!(!t.path().join(DIR).join("dev.secrets.toml").exists());
     }
 
     #[test]

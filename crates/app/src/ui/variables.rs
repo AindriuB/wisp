@@ -26,7 +26,7 @@ use wisp_storage::vault::SecretValue;
 use self::backend::{NEED_BIND, StoreBackend};
 use self::model::{
     Edit, Existing, FolderSlot, Form, MASK, Op, Place, RULE_LINE, RowView, RunResult, SECRET_LABEL,
-    Snapshot, Store, Target, everything, find_pending, masked_name, merge_pending,
+    Snapshot, Store, Target, everything, find_pending, masked_name, merge_pending, merge_removal,
     needs_plain_confirm, place_choices, place_file, place_label, plain_confirm, run_edits,
     save_block, split_rows, store_line,
 };
@@ -378,11 +378,12 @@ impl VariablesView {
 
     /// Make `edits` pending for what the view shows now, as Apply would.
     #[cfg(test)]
-    pub fn hold(&mut self, edits: Vec<Edit>, cx: &App) {
+    pub fn hold(&mut self, edits: Vec<Edit>, cx: &mut Context<Self>) {
         let now = self.current_target(&self.snapshot(cx));
         self.pending = edits;
         self.target = Some(now);
         self.target_tab = self.tab.clone();
+        self.sync_pending(cx);
     }
 
     #[cfg(test)]
@@ -393,6 +394,17 @@ impl VariablesView {
     /// Close the view: the close button, Escape and ⌘⇧V. With unsaved edits it asks first
     /// (Save / Discard / Cancel); asked again while asking, it cancels.
     pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving {
+            // No prompt over a running Save: close when it finishes, or ask again to stay.
+            if self.close_after_save.take().is_some() {
+                self.message = Some("Saving…".into());
+            } else {
+                self.close_after_save = Some(window.window_handle());
+                self.message = Some("Closes when the save finishes".into());
+            }
+            cx.notify();
+            return;
+        }
         if self.pending.is_empty() {
             self.dismiss(window, cx);
         } else if self.closing {
@@ -426,8 +438,13 @@ impl VariablesView {
     ) {
         self.closing = false;
         match answer {
-            CloseAnswer::Cancel => {}
+            CloseAnswer::Cancel => self.close_after_save = None,
             CloseAnswer::Discard => {
+                if self.saving {
+                    self.message = Some("Wait for the save to finish".into());
+                    cx.notify();
+                    return;
+                }
                 self.discard(cx);
                 self.dismiss(window, cx);
                 return;
@@ -472,6 +489,12 @@ pub enum CloseAnswer {
 
 impl VariablesView {
     fn env_action(&mut self, action: EnvAction, cx: &mut Context<Self>) {
+        // A store move under a running Save would change the store the Save assumed.
+        if self.saving {
+            self.message = Some("Wait for the save to finish".into());
+            cx.notify();
+            return;
+        }
         self.workspace
             .update(cx, |w, cx| w.request_env_action(action, cx));
     }
@@ -681,6 +704,7 @@ impl VariablesView {
                     self.target_tab = None;
                 }
                 self.editor = None;
+                self.sync_pending(cx);
                 self.message = Some("Unchanged: the stored secret is kept".into());
                 self.clear_inputs(window, cx);
                 cx.notify();
@@ -696,9 +720,18 @@ impl VariablesView {
             self.target = Some(now);
             self.target_tab = self.tab.clone();
         }
-        merge_pending(&mut self.pending, edit);
+        if delete {
+            if let Err(why) = merge_removal(&mut self.pending, edit) {
+                self.message = Some(why);
+                cx.notify();
+                return;
+            }
+        } else {
+            merge_pending(&mut self.pending, edit);
+        }
         self.editor = None;
         self.message = None;
+        self.sync_pending(cx);
         self.clear_inputs(window, cx);
         cx.notify();
     }
@@ -737,11 +770,25 @@ impl VariablesView {
         }
     }
 
+    /// Tell the workspace how many edits are pending, so quitting can ask. Called after every
+    /// change to `pending`.
+    fn sync_pending(&self, cx: &mut Context<Self>) {
+        let n = self.pending.len();
+        self.workspace.update(cx, |w, _| w.set_pending_variables(n));
+    }
+
     pub fn discard(&mut self, cx: &mut Context<Self>) {
+        // Discarding under a running Save would drop edits it is still writing.
+        if self.saving {
+            self.message = Some("Wait for the save to finish".into());
+            cx.notify();
+            return;
+        }
         self.pending.clear();
         self.target = None;
         self.target_tab = None;
         self.message = None;
+        self.sync_pending(cx);
         cx.notify();
     }
 
@@ -798,7 +845,13 @@ impl VariablesView {
                 })
                 .await;
             // What was written lands in the tab and the workspace even if the view has closed.
+            // A tab closed during the run takes nothing: its request edits stay pending.
+            let tab_open = match &tab {
+                Some(t) => workspace.read_with(cx, |w, _| w.all_tabs().any(|x| x == t)),
+                None => true,
+            };
             if !request_ops.is_empty()
+                && tab_open
                 && let Some(tab) = &tab
             {
                 tab.update(cx, |t, cx| apply_request_ops(t, &request_ops, cx));
@@ -818,9 +871,11 @@ impl VariablesView {
                     }
                 });
             }
-            let to_tab = !request_ops.is_empty();
-            this.update(cx, |v, cx| v.finish_save(sent, result, to_tab, cx))
-                .ok();
+            let to_tab = !request_ops.is_empty() && tab_open;
+            this.update(cx, |v, cx| {
+                v.finish_save(sent, result, to_tab, tab_open, cx)
+            })
+            .ok();
         })
         .detach();
     }
@@ -830,21 +885,42 @@ impl VariablesView {
         sent: Vec<Edit>,
         result: RunResult,
         to_tab: bool,
+        tab_open: bool,
         cx: &mut Context<Self>,
     ) {
         self.saving = false;
         let saved = &sent[..result.saved];
-        // Drop exactly the edits that were written; anything else stays pending.
-        self.pending.retain(|e| !saved.contains(e));
+        // Drop exactly the edits that were written; anything else stays pending. With the tab
+        // gone, the edits that only reached its draft were not applied and stay pending.
+        let title = self
+            .target
+            .as_ref()
+            .map(|t| t.title.clone())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| "The request".into());
+        let unapplied = |i: usize| !tab_open && result.request_edits.contains(&i);
+        let kept: Vec<&Edit> = saved
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| unapplied(*i))
+            .map(|(_, e)| e)
+            .collect();
+        self.pending
+            .retain(|e| kept.contains(&e) || !saved.contains(e));
         if self.pending.is_empty() {
             self.target = None;
             self.target_tab = None;
         }
+        let closed = !tab_open && !kept.is_empty();
         self.message = Some(match &result.error {
+            None if closed => {
+                format!("{title} was closed: request-variable changes were not applied")
+            }
             None if !to_tab => "Saved".into(),
             None => "Saved; request variables are in the tab: save the request to keep them".into(),
             Some((name, e)) => format!("{name} was not saved: {e}"),
         });
+        self.sync_pending(cx);
         self.close_if_saved(cx);
         cx.notify();
     }
@@ -1168,6 +1244,7 @@ impl VariablesView {
             )
         };
         let keychain_ok = matches!(probe, Some(Ok(())));
+        let saving = self.saving;
         let text = store_line(&env.name, &s.store.text(status.as_ref()));
         let mut col = v_flex()
             .gap_1()
@@ -1195,7 +1272,7 @@ impl VariablesView {
             menu =
                 menu.child(
                     style::secondary("var-to-keychain", "Keychain", ButtonSize::Small)
-                        .disabled(!keychain_ok)
+                        .disabled(!keychain_ok || saving)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.env_action(EnvAction::MoveToKeychain, cx)
                         })),
@@ -1204,7 +1281,7 @@ impl VariablesView {
         if pm.move_to_file {
             menu = menu.child(
                 style::secondary("var-to-file", "file", ButtonSize::Small)
-                    .disabled(!keychain_ok)
+                    .disabled(!keychain_ok || saving)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.env_action(EnvAction::MoveToFile { allow_drop: false }, cx)
                     })),
@@ -1217,13 +1294,14 @@ impl VariablesView {
                     format!("Import {}.secrets.toml", env.name),
                     ButtonSize::Small,
                 )
-                .disabled(!keychain_ok)
+                .disabled(!keychain_ok || saving)
                 .on_click(cx.listener(|this, _, _, cx| this.env_action(EnvAction::ImportFile, cx))),
             );
         }
         if s.store == Store::Unbound {
             menu = menu.child(
                 style::secondary("var-bind", "Enable keychain secrets…", ButtonSize::Small)
+                    .disabled(saving)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.env_action(EnvAction::Bind { retry: None }, cx)
                     })),

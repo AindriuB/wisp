@@ -1097,3 +1097,246 @@ fn unchecking_secret_needs_a_typed_value(cx: &mut TestAppContext) {
     assert!(read(&fx, "environments/dev.toml").contains("now-plain"));
     assert!(stored(&fx, "dev", "token").is_none());
 }
+
+/// f-1xe3: a Save that planned for keychain mode must not write after the store moved to file.
+#[gpui::test]
+fn the_backend_refuses_a_plain_write_after_the_store_moved_to_file(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    let id = CollectionId::parse(ID).unwrap();
+    write(
+        fx.root.join("environments/kc.toml"),
+        "secrets = \"keychain\"\nsecret_names = [\"A\", \"B\"]\n[vars]\nhost = \"h\"\n",
+    );
+    for n in ["A", "B"] {
+        fx.store
+            .set(
+                &secret_account(&id, "kc", n),
+                &SecretValue::new(format!("val-{n}")),
+            )
+            .unwrap();
+    }
+    let data = DataDir::at(fx._dir.path().join("data"));
+    let mut b = StoreBackend {
+        root: fx.root.clone(),
+        env: Some(wisp_core::request::Environment {
+            name: "kc".into(),
+            vars: vec![Var {
+                name: "host".into(),
+                value: "h".into(),
+            }],
+            secrets: Vec::new(),
+        }),
+        env_loaded: true,
+        store: Store::Keychain,
+        data: Some(data.clone()),
+        stores: fx.store.clone(),
+        folders: Vec::new(),
+        collection: Default::default(),
+        request_ops: Vec::new(),
+    };
+    wisp_storage::vault::migrate_to_file(
+        &fx.root,
+        "kc",
+        &id,
+        &*fx.store,
+        false,
+        &wisp_storage::vault::VaultCtx::new(data),
+    )
+    .unwrap();
+    let before = read(&fx, "environments/kc.secrets.toml");
+    assert!(b.set_env_var("host", "x").is_err());
+    assert!(b.remove_env_var("host").is_err());
+    let after = read(&fx, "environments/kc.secrets.toml");
+    assert_eq!(before, after);
+    assert!(
+        after.contains("val-A") && after.contains("val-B"),
+        "{after}"
+    );
+}
+
+/// f-1xe3: the store menu and `env_action` wait while a Save runs.
+#[gpui::test]
+fn store_actions_wait_while_a_save_runs(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    let (v, cx) = &mut view(&fx, cx);
+    v.update(cx, |v, cx| {
+        v.hold(vec![edit("a", "1", false, Place::Collection)], cx);
+        v.save(cx);
+        assert!(v.saving);
+        v.env_action(EnvAction::MoveToFile { allow_drop: false }, cx);
+        assert_eq!(v.message(), Some("Wait for the save to finish"));
+    });
+    cx.run_until_parked();
+    let dev = read(&fx, "environments/dev.toml");
+    assert!(dev.contains("keychain"), "the store did not move: {dev}");
+}
+
+/// f-zgw8: a request variable that a folder also sets cannot be made secret.
+#[gpui::test]
+fn a_request_variable_shadowed_by_a_folder_cannot_be_made_secret(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    fx.tab.update(cx, |t, cx| {
+        t.edit(
+            |d| {
+                d.vars.push(Var {
+                    name: "host".into(),
+                    value: "mine".into(),
+                })
+            },
+            cx,
+        )
+    });
+    let (v, cx) = &mut view(&fx, cx);
+    v.update_in(cx, |v, window, cx| {
+        v.open_editor(Some("host".into()), window, cx);
+        v.set_secret(true, window, cx);
+        let ed = v.editor.as_ref().unwrap();
+        assert!(!ed.secret);
+        assert_eq!(ed.secret_lock, Some(model::SHADOWED_SECRET_NOTE));
+    });
+}
+
+/// f-ncnw: a tab closed while its Save runs keeps its request edits pending.
+#[gpui::test]
+fn a_tab_closed_mid_save_keeps_its_request_edits_pending(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    let (v, cx) = &mut view(&fx, cx);
+    v.update(cx, |v, cx| {
+        v.hold(
+            vec![
+                edit("rv", "1", false, Place::Request),
+                edit("a", "1", false, Place::Collection),
+            ],
+            cx,
+        );
+        v.save(cx);
+        assert!(v.saving);
+    });
+    let tab = fx.tab.clone();
+    fx.ws.update(cx, |w, cx| w.close_tab_entity(&tab, cx));
+    cx.run_until_parked();
+    v.read_with(cx, |v, _| {
+        assert_eq!(v.pending().len(), 1, "{:?}", v.pending());
+        assert_eq!(v.pending()[0].place, Place::Request);
+        let m = v.message().unwrap_or_default();
+        assert!(
+            m.contains("was closed: request-variable changes were not applied"),
+            "{m}"
+        );
+        assert!(!m.contains("Saved"));
+    });
+    assert!(read(&fx, "collection.toml").contains("a = \"1\""));
+}
+
+/// f-nq6w: a removal for another layer does not replace a pending edit for the name.
+#[gpui::test]
+fn remove_from_env_refuses_while_a_request_edit_is_pending(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    let (v, cx) = &mut view(&fx, cx);
+    v.update_in(cx, |v, window, cx| {
+        v.hold(vec![edit("plain", "x", false, Place::Request)], cx);
+        v.open_editor(Some("plain".into()), window, cx);
+        v.remove_from_env(window, cx);
+        assert_eq!(v.pending().len(), 1);
+        assert_eq!(v.pending()[0].place, Place::Request);
+        let m = v.message().unwrap_or_default().to_string();
+        assert!(
+            m.contains("plain already has an unsaved change for the request"),
+            "{m}"
+        );
+    });
+}
+
+// ---- 215: lifetime ----
+
+/// f-j6sz: closing during a Save shows no prompt and closes when it finishes; closing again
+/// stays open.
+#[gpui::test]
+fn closing_while_saving_closes_after_the_save(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    let (v, cx) = &mut view(&fx, cx);
+    let dismissed = watch_dismiss(v, cx);
+    v.update_in(cx, |v, window, cx| {
+        v.hold(vec![edit("a", "1", false, Place::Collection)], cx);
+        v.save(cx);
+        v.close(window, cx);
+        assert!(!v.asking_to_close(), "no prompt over a running save");
+        assert_eq!(v.message(), Some("Closes when the save finishes"));
+    });
+    cx.run_until_parked();
+    assert!(dismissed.get());
+    assert!(read(&fx, "collection.toml").contains("a = \"1\""));
+    // A second close during the save stays open.
+    let fx = fixture(cx, "dev");
+    let (v, cx) = &mut view(&fx, cx);
+    let dismissed = watch_dismiss(v, cx);
+    v.update_in(cx, |v, window, cx| {
+        v.hold(vec![edit("a", "1", false, Place::Collection)], cx);
+        v.save(cx);
+        v.close(window, cx);
+        v.close(window, cx);
+    });
+    cx.run_until_parked();
+    assert!(!dismissed.get());
+}
+
+/// f-j6sz: Cancel after Save from the close prompt keeps the view open.
+#[gpui::test]
+fn cancel_after_save_from_prompt_keeps_the_view_open(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    let (v, cx) = &mut view(&fx, cx);
+    let dismissed = watch_dismiss(v, cx);
+    v.update_in(cx, |v, window, cx| {
+        v.hold(vec![edit("a", "1", false, Place::Collection)], cx);
+        v.close(window, cx);
+        v.answer_close(CloseAnswer::Save, window, cx);
+        assert!(v.saving);
+        v.answer_close(CloseAnswer::Cancel, window, cx);
+    });
+    cx.run_until_parked();
+    assert!(!dismissed.get());
+    v.read_with(cx, |v, _| assert!(v.pending().is_empty()));
+}
+
+/// f-j6sz: Discard waits while a Save runs.
+#[gpui::test]
+fn discard_waits_while_a_save_runs(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    let (v, cx) = &mut view(&fx, cx);
+    v.update(cx, |v, cx| {
+        v.hold(vec![edit("a", "1", false, Place::Collection)], cx);
+        v.save(cx);
+        v.discard(cx);
+        assert_eq!(v.pending().len(), 1);
+        assert_eq!(v.message(), Some("Wait for the save to finish"));
+    });
+    cx.run_until_parked();
+    v.read_with(cx, |v, _| assert!(v.pending().is_empty()));
+}
+
+/// f-23f8: the workspace's pending count follows apply, discard and save.
+#[gpui::test]
+fn pending_variables_count_follows_apply_discard_and_save(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    let (v, cx) = &mut view(&fx, cx);
+    let count = |cx: &mut VisualTestContext| fx.ws.read_with(cx, |w, _| w.pending_variables());
+    assert_eq!(count(cx), 0);
+    v.update_in(cx, |v, window, cx| {
+        v.open_editor(Some("spare".into()), window, cx);
+        v.editor.as_mut().unwrap().form.set_place(Place::Collection);
+        v.value_input
+            .update(cx, |i, cx| i.set_value("y", window, cx));
+        v.apply_editor(false, window, cx);
+        assert_eq!(v.pending().len(), 1);
+    });
+    assert_eq!(count(cx), 1);
+    v.update(cx, |v, cx| v.discard(cx));
+    assert_eq!(count(cx), 0);
+    v.update(cx, |v, cx| {
+        v.hold(vec![edit("a", "1", false, Place::Collection)], cx)
+    });
+    assert_eq!(count(cx), 1);
+    v.update(cx, |v, cx| v.save(cx));
+    cx.run_until_parked();
+    assert_eq!(count(cx), 0);
+}
