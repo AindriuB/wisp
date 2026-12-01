@@ -1,0 +1,448 @@
+//! The Variables view over a real collection on disk, a `MemoryStore` and a temp data dir. The
+//! OS keychain and the user's settings are never touched.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use gpui::{Entity, TestAppContext, VisualTestContext};
+use wisp_core::request::Var;
+use wisp_storage::collection::CollectionId;
+use wisp_storage::data_dir::DataDir;
+use wisp_storage::vault::{MemoryStore, SecretStore, SecretValue, bind, secret_account};
+
+use super::model::{Backend, Edit, Place, RULE_LINE, run_edits};
+use super::*;
+use crate::settings::Settings;
+use crate::tab::RequestTab;
+use crate::ui::root::WorkspaceView;
+use crate::vault::SharedStores;
+
+const ID: &str = "abcdef0123456789";
+/// The keychain secret's value. It must never appear in row text, a file or a log.
+const SENTINEL: &str = "SENTINEL-s3cret-7f3a";
+/// A secret typed in the view.
+const TYPED: &str = "TYPED-s3cret-91bc";
+
+struct Fx {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    store: Arc<MemoryStore>,
+    ws: Entity<Workspace>,
+    tab: Entity<RequestTab>,
+}
+
+fn write(path: PathBuf, text: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+/// A bound collection: keychain-mode `dev` (secret `token`), file-mode `file` (secret `fkey`),
+/// folder `api` and a request `api/r` using host, token, region and a missing name.
+fn fixture(cx: &mut TestAppContext, env: &str) -> Fx {
+    cx.update(gpui_component::init);
+    let dir = tempfile::tempdir().unwrap();
+    let data = DataDir::at(dir.path().join("data"));
+    let root = dir.path().join("coll");
+    write(
+        root.join("collection.toml"),
+        &format!("format = 1\nid = \"{ID}\"\n[vars]\nhost = \"coll-host\"\nspare = \"x\"\n"),
+    );
+    write(
+        root.join("api/folder.toml"),
+        "[vars]\nhost = \"folder-host\"\n",
+    );
+    write(
+        root.join("environments/dev.toml"),
+        "secrets = \"keychain\"\nsecret_names = [\"token\"]\n[vars]\nhost = \"env-host\"\nplain = \"p\"\n",
+    );
+    write(
+        root.join("environments/file.toml"),
+        "[vars]\nhost = \"f\"\n",
+    );
+    write(
+        root.join("environments/file.secrets.toml"),
+        &format!("[vars]\nfkey = \"{SENTINEL}\"\n"),
+    );
+    let root = root.canonicalize().unwrap();
+    let id = CollectionId::parse(ID).unwrap();
+    bind(&data, &id, &root).unwrap();
+    let store = Arc::new(MemoryStore::new());
+    store
+        .set(
+            &secret_account(&id, "dev", "token"),
+            &SecretValue::new(SENTINEL),
+        )
+        .unwrap();
+    let shared: SharedStores = store.clone();
+    let ws = cx.new(|cx| {
+        Workspace::with_data_dir(Settings::default(), None, None, shared, Some(data), cx)
+    });
+    let r = root.clone();
+    ws.update(cx, |w, cx| w.open_collection(&r, cx).unwrap());
+    cx.run_until_parked();
+    ws.update(cx, |w, cx| w.set_environment(Some(env), cx).unwrap());
+    cx.run_until_parked();
+    let rel = wisp_storage::ops::create_request(&root, Path::new("api"), "r").unwrap();
+    ws.update(cx, |w, cx| {
+        w.reload_tree(cx);
+        w.open_request(&rel, cx)
+    });
+    let tab = ws.read_with(cx, |w, _| w.active_tab().unwrap());
+    tab.update(cx, |t, cx| {
+        t.edit(
+            |d| {
+                d.url = "{{host}}/{{token}}/{{fkey}}/{{nope}}/{{region}}".into();
+                d.vars = vec![Var {
+                    name: "region".into(),
+                    value: "eu".into(),
+                }];
+            },
+            cx,
+        )
+    });
+    Fx {
+        _dir: dir,
+        root,
+        store,
+        ws,
+        tab,
+    }
+}
+
+fn view(fx: &Fx, cx: &mut TestAppContext) -> (Entity<VariablesView>, VisualTestContext) {
+    let (ws, tab) = (fx.ws.clone(), fx.tab.clone());
+    let (v, vcx) =
+        cx.add_window_view(|window, cx| VariablesView::new(ws, Some(tab), None, window, cx));
+    (v, vcx.clone())
+}
+
+fn edit(name: &str, value: &str, secret: bool, place: Place) -> Edit {
+    Edit {
+        name: name.into(),
+        value: SecretValue::new(value),
+        secret,
+        place,
+        delete: false,
+    }
+}
+
+fn save(v: &Entity<VariablesView>, edits: Vec<Edit>, cx: &mut VisualTestContext) {
+    v.update(cx, |v, cx| {
+        v.pending = edits;
+        v.save(cx);
+    });
+    cx.run_until_parked();
+}
+
+/// Every file under `root`, as text, except the file-mode secrets files.
+fn collection_text(root: &Path) -> String {
+    let mut out = String::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if !p.to_string_lossy().ends_with(".secrets.toml") {
+                out.push_str(&std::fs::read_to_string(&p).unwrap_or_default());
+            }
+        }
+    }
+    out
+}
+
+fn stored(fx: &Fx, env: &str, name: &str) -> Option<String> {
+    let id = CollectionId::parse(ID).unwrap();
+    fx.store
+        .get(&secret_account(&id, env, name))
+        .ok()
+        .flatten()
+        .map(|v| v.expose().to_string())
+}
+
+#[gpui::test]
+fn the_view_opens_on_the_request_and_shows_its_rows(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    let ws = fx.ws.clone();
+    let (root_view, cx) = cx.add_window_view(|window, cx| WorkspaceView::new(ws, window, cx));
+    root_view.update_in(cx, |r, window, cx| {
+        r.open_variables(Some("host".into()), window, cx)
+    });
+    cx.run_until_parked();
+    let v = root_view
+        .read_with(cx, |r, _| r.variables_view())
+        .expect("view open");
+    let (used, _) = v.read_with(cx, |v, cx| v.rows(cx));
+    let host = used.iter().find(|r| r.name == "host").expect("host row");
+    assert_eq!(host.value, "folder-host");
+    assert_eq!(host.chip, "api");
+    let title = v.read_with(cx, |v, cx| super::title(&v.snapshot(cx).title));
+    assert!(title.starts_with("Variables — "), "{title}");
+    assert!(
+        v.read_with(cx, |v, _| v.editor.is_some()),
+        "host is preselected"
+    );
+    v.update_in(cx, |v, window, cx| v.close(window, cx));
+    cx.run_until_parked();
+    assert!(root_view.read_with(cx, |r, _| r.variables_view().is_none()));
+}
+
+#[gpui::test]
+fn rows_carry_chips_missing_and_unused(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    let (v, cx) = &mut view(&fx, cx);
+    let (used, unused) = v.read_with(cx, |v, cx| v.rows(cx));
+    let get = |n: &str| used.iter().find(|r| r.name == n).unwrap().clone();
+    assert!(get("nope").missing);
+    assert_eq!(get("region").chip, "request");
+    let token = get("token");
+    assert!(token.secret);
+    assert_eq!(token.store, Some("Keychain"));
+    assert!(unused.iter().any(|r| r.name == "spare"));
+    assert!(unused.iter().any(|r| r.name == "plain"));
+    assert_eq!(
+        RULE_LINE,
+        "The closest value wins: request › folder › environment › collection"
+    );
+}
+
+#[gpui::test]
+fn the_secret_is_absent_from_rows_expanded_rows_and_show_everything(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    let (v, cx) = &mut view(&fx, cx);
+    // The secret really is loaded, so its absence below means something.
+    let loaded = fx.ws.read_with(cx, |w, _| {
+        w.active_collection()
+            .and_then(|c| c.active_env.as_ref())
+            .is_some_and(|e| e.secrets.iter().any(|s| s.value == SENTINEL))
+    });
+    assert!(loaded);
+    let text = v.read_with(cx, |v, cx| {
+        let (a, b) = v.rows(cx);
+        format!("{a:?}{b:?}{:?}", v.everything_rows(cx))
+    });
+    assert!(!text.contains(SENTINEL), "{text}");
+    assert!(text.contains("token"));
+}
+
+#[gpui::test]
+fn a_new_keychain_secret_lands_in_the_store_and_in_no_collection_file(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    let (v, cx) = &mut view(&fx, cx);
+    save(v, vec![edit("apikey", TYPED, true, Place::Request)], cx);
+    assert_eq!(
+        v.read_with(cx, |v, _| v.message().map(str::to_string)),
+        Some("Saved".into())
+    );
+    assert_eq!(stored(&fx, "dev", "apikey").as_deref(), Some(TYPED));
+    let files = collection_text(&fx.root);
+    assert!(!files.contains(TYPED), "{files}");
+    assert!(!files.contains(SENTINEL));
+    let rows = v.read_with(cx, |v, cx| format!("{:?}", v.everything_rows(cx)));
+    assert!(!rows.contains(TYPED));
+}
+
+#[gpui::test]
+fn a_plain_value_made_secret_moves_to_the_store_and_leaves_the_file(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    let (v, cx) = &mut view(&fx, cx);
+    save(v, vec![edit("plain", TYPED, true, Place::Environment)], cx);
+    assert_eq!(stored(&fx, "dev", "plain").as_deref(), Some(TYPED));
+    let dev = std::fs::read_to_string(fx.root.join("environments/dev.toml")).unwrap();
+    assert!(!dev.contains("plain = "), "{dev}");
+    assert!(dev.contains("env-host"), "other vars stay: {dev}");
+}
+
+#[gpui::test]
+fn a_file_mode_secret_goes_to_the_secrets_file_only(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "file");
+    let (v, cx) = &mut view(&fx, cx);
+    save(v, vec![edit("fnew", TYPED, true, Place::Environment)], cx);
+    let secrets = std::fs::read_to_string(fx.root.join("environments/file.secrets.toml")).unwrap();
+    assert!(secrets.contains(TYPED));
+    assert!(secrets.contains(SENTINEL), "existing secrets kept");
+    assert!(!collection_text(&fx.root).contains(TYPED));
+}
+
+#[gpui::test]
+fn folder_collection_and_request_edits_go_to_their_own_place(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    let (v, cx) = &mut view(&fx, cx);
+    save(
+        v,
+        vec![
+            edit("fvar", "1", false, Place::Folder(0)),
+            edit("cvar", "2", false, Place::Collection),
+            edit("rvar", "3", false, Place::Request),
+            edit("evar", "4", false, Place::Environment),
+        ],
+        cx,
+    );
+    let read = |p: &str| std::fs::read_to_string(fx.root.join(p)).unwrap();
+    assert!(read("api/folder.toml").contains("fvar"));
+    assert!(read("collection.toml").contains("cvar"));
+    assert!(read("environments/dev.toml").contains("evar"));
+    let vars = fx.tab.read_with(cx, |t, _| t.draft.vars.clone());
+    assert!(vars.iter().any(|v| v.name == "rvar" && v.value == "3"));
+    assert!(v.read_with(cx, |v, _| v.pending().is_empty()));
+}
+
+#[gpui::test]
+fn a_secret_without_keychain_binding_stops_and_keeps_the_plain_value(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    // Unbind by pointing the data dir's binding elsewhere: the store write fails.
+    let (v, cx) = &mut view(&fx, cx);
+    let other = tempfile::tempdir().unwrap();
+    v.update(cx, |v, cx| {
+        v.pending = vec![edit("plain", TYPED, true, Place::Environment)];
+        let s = v.snapshot(cx);
+        let mut b = StoreBackend {
+            root: s.root.clone(),
+            env: s.env.clone(),
+            store: s.store,
+            data: Some(DataDir::at(other.path().join("data"))),
+            stores: fx.store.clone(),
+            folders: Vec::new(),
+            collection: s.collection.clone(),
+            request_vars: Vec::new(),
+        };
+        let r = run_edits(&v.pending, s.env.as_ref(), &mut b);
+        assert_eq!(r.saved, 0);
+        assert!(r.error.is_some());
+    });
+    let dev = std::fs::read_to_string(fx.root.join("environments/dev.toml")).unwrap();
+    assert!(dev.contains("plain = "), "the plain value stays: {dev}");
+    assert_eq!(stored(&fx, "dev", "plain"), None);
+}
+
+#[gpui::test]
+fn the_edit_panel_limits_a_secret_to_the_environment(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    let (v, cx) = &mut view(&fx, cx);
+    v.update_in(cx, |v, window, cx| {
+        v.open_editor(Some("region".into()), window, cx);
+        assert_eq!(v.editor.as_ref().unwrap().place, Place::Request);
+        v.set_secret(true, window, cx);
+        assert_eq!(v.editor.as_ref().unwrap().place, Place::Environment);
+        v.set_place(Place::Collection, cx);
+        assert_eq!(v.editor.as_ref().unwrap().place, Place::Environment);
+        v.apply_editor(false, window, cx);
+        let p = &v.pending()[0];
+        assert!(p.secret);
+        assert_eq!(
+            p.value.expose(),
+            "eu",
+            "the typed value moved to the masked input"
+        );
+    });
+    let (used, _) = v.read_with(cx, |v, cx| v.rows(cx));
+    let region = used.iter().find(|r| r.name == "region").unwrap();
+    assert!(region.unsaved);
+    assert_eq!(region.value, MASK);
+}
+
+#[gpui::test]
+fn unchecking_secret_waits_for_the_plain_text_confirmation(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    let (v, cx) = &mut view(&fx, cx);
+    v.update_in(cx, |v, window, cx| {
+        v.open_editor(Some("token".into()), window, cx);
+        assert!(v.editor.as_ref().unwrap().secret);
+        v.set_secret(false, window, cx);
+        v.apply_editor(false, window, cx);
+        assert!(v.pending().is_empty());
+        assert_eq!(
+            v.message(),
+            Some("Confirm writing the value in plain text first")
+        );
+        v.editor.as_mut().unwrap().plain_confirmed = true;
+        v.apply_editor(false, window, cx);
+        assert_eq!(v.pending().len(), 1);
+    });
+}
+
+#[derive(Default)]
+struct Log(Vec<String>, Option<&'static str>);
+
+impl Backend for Log {
+    fn set_secret(&mut self, n: &str, _: &SecretValue) -> Result<(), String> {
+        self.hit(format!("set_secret {n}"))
+    }
+    fn delete_secret(&mut self, n: &str) -> Result<(), String> {
+        self.hit(format!("delete_secret {n}"))
+    }
+    fn set_env_var(&mut self, n: &str, _: &str) -> Result<(), String> {
+        self.hit(format!("set_env_var {n}"))
+    }
+    fn remove_env_var(&mut self, n: &str) -> Result<(), String> {
+        self.hit(format!("remove_env_var {n}"))
+    }
+    fn set_folder_var(&mut self, _: usize, n: &str, _: &str) -> Result<(), String> {
+        self.hit(format!("set_folder_var {n}"))
+    }
+    fn set_collection_var(&mut self, n: &str, _: &str) -> Result<(), String> {
+        self.hit(format!("set_collection_var {n}"))
+    }
+    fn set_request_var(&mut self, n: &str, _: &str) -> Result<(), String> {
+        self.hit(format!("set_request_var {n}"))
+    }
+}
+
+impl Log {
+    fn hit(&mut self, c: String) -> Result<(), String> {
+        let fail = self.1.is_some_and(|f| f == c);
+        self.0.push(c);
+        if fail { Err("boom".into()) } else { Ok(()) }
+    }
+}
+
+#[test]
+fn run_edits_plans_each_edit_against_the_state_the_earlier_ones_left() {
+    let mut log = Log::default();
+    let edits = [
+        edit("k", "v", false, Place::Environment),
+        edit("k", "s", true, Place::Environment),
+    ];
+    let r = run_edits(&edits, None, &mut log);
+    assert_eq!(r.saved, 2);
+    assert_eq!(log.0, ["set_env_var k", "set_secret k", "remove_env_var k"]);
+}
+
+#[test]
+fn run_edits_stops_at_the_first_failure() {
+    let mut log = Log(Vec::new(), Some("set_folder_var b"));
+    let edits = [
+        edit("a", "1", false, Place::Collection),
+        edit("b", "2", false, Place::Folder(0)),
+        edit("c", "3", false, Place::Request),
+    ];
+    let r = run_edits(&edits, None, &mut log);
+    assert_eq!(r.saved, 1);
+    assert_eq!(r.error, Some(("b".into(), "boom".into())));
+    assert_eq!(log.0.len(), 2, "c never ran");
+}
+
+#[test]
+fn the_title_names_the_request() {
+    assert_eq!(title("Get user"), "Variables — Get user");
+    assert_eq!(title(""), "Variables");
+}
+
+/// AC8: no `tracing` call in the files this view owns can carry a value.
+#[test]
+fn no_tracing_call_in_the_owned_files_logs_a_value() {
+    let sources = [
+        include_str!("../variables.rs"),
+        include_str!("model.rs"),
+        include_str!("backend.rs"),
+        include_str!("../request/vars.rs"),
+    ];
+    for src in sources {
+        for line in src.lines().filter(|l| l.contains("tracing::")) {
+            assert!(
+                !line.contains("expose") && !line.contains("value"),
+                "a tracing call names a value: {line}"
+            );
+        }
+    }
+}

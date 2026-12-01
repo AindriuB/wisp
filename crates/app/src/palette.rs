@@ -28,7 +28,7 @@ pub enum CommandId {
     ChooseCaFile,
     ClearCaFile,
     ToggleConfirmSend,
-    EnvSecrets,
+    Variables,
     ShareSecrets,
 }
 
@@ -86,7 +86,7 @@ impl CommandId {
         CommandId::ChooseCaFile,
         CommandId::ClearCaFile,
         CommandId::ToggleConfirmSend,
-        CommandId::EnvSecrets,
+        CommandId::Variables,
         CommandId::ShareSecrets,
     ];
 
@@ -114,7 +114,7 @@ impl CommandId {
             CommandId::ChooseCaFile => "Choose CA certificate file…",
             CommandId::ClearCaFile => "Clear CA certificate file",
             CommandId::ToggleConfirmSend => "Toggle confirm before send (this environment)",
-            CommandId::EnvSecrets => "Environment secrets…",
+            CommandId::Variables => "Variables…",
             CommandId::ShareSecrets => "Share keychain secrets with another folder…",
         }
     }
@@ -339,7 +339,7 @@ mod tests {
         let mut shown = all.clone();
         retain_available(&mut shown, true);
         assert!(has(&shown));
-        assert!(hidden.iter().any(|i| i.label == "Environment secrets…"));
+        assert!(hidden.iter().any(|i| i.label == "Variables…"));
     }
 
     fn order(items: &[PaletteItem], q: &str) -> Vec<usize> {

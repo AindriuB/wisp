@@ -1,16 +1,23 @@
-//! Vars sub-tab: add, rename, edit and remove `Request.vars`.
+//! Vars sub-tab: the request's own variables, read-only, with "Open in Variables". Editing
+//! happens in the Variables view.
 
 use gpui::{
-    AppContext as _, Context, Entity, IntoElement, ParentElement, Render, SharedString, Styled,
-    Subscription, Window, div,
+    Context, Entity, IntoElement, ParentElement, Render, SharedString, Styled, Subscription,
+    Window, div,
 };
+use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use wisp_core::redact::is_credential_name;
 use wisp_core::request::{KeyValue, Var};
 
+use crate::actions::ShowVariables;
 use crate::tab::{RequestTab, TabEvent};
-use crate::ui::kv::{KvEvent, KvOptions, KvTable};
+use crate::ui::style::{self, ButtonSize};
+
+/// What stands in for a credential-named variable's value.
+const MASK: &str = "••••••••";
 
 /// `Var`s as table rows; `enabled` is always true on the way in.
+#[cfg_attr(not(test), allow(dead_code))] // kept for its tests; the editor table moved to Variables
 pub fn vars_to_rows(vars: &[Var]) -> Vec<KeyValue> {
     vars.iter()
         .map(|v| KeyValue {
@@ -22,6 +29,7 @@ pub fn vars_to_rows(vars: &[Var]) -> Vec<KeyValue> {
 }
 
 /// Table rows as `Var`s; `enabled` is ignored.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn rows_to_vars(rows: &[KeyValue]) -> Vec<Var> {
     rows.iter()
         .map(|r| Var {
@@ -49,76 +57,82 @@ fn duplicate_notes(vars: &[Var]) -> Vec<Option<SharedString>> {
     notes
 }
 
+/// The text a row shows for `v`: credential-named values are masked.
+pub fn shown_value(v: &Var) -> String {
+    if is_credential_name(&v.name) {
+        MASK.into()
+    } else {
+        v.value.clone()
+    }
+}
+
 pub struct VarsEditor {
     tab: Entity<RequestTab>,
-    table: Entity<KvTable>,
     _subs: Vec<Subscription>,
 }
 
 impl VarsEditor {
-    pub fn new(tab: Entity<RequestTab>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let vars = tab.read(cx).draft.vars.clone();
-        let rows = vars_to_rows(&vars);
-        let table = cx.new(|cx| {
-            let mut t = KvTable::new(
-                rows,
-                KvOptions {
-                    name_placeholder: "name".into(),
-                    value_placeholder: "value".into(),
-                    toggles: false,
-                    mask_values: false,
-                },
-                window,
-                cx,
-            );
-            t.set_row_mask(is_credential_name, window, cx);
-            t.set_annotations(duplicate_notes(&vars), cx);
-            t
-        });
-        let subs = vec![
-            cx.subscribe(&table, Self::on_table),
-            cx.subscribe_in(&tab, window, Self::on_tab),
-        ];
-        Self {
-            tab,
-            table,
-            _subs: subs,
-        }
-    }
-
-    fn on_table(&mut self, _: Entity<KvTable>, event: &KvEvent, cx: &mut Context<Self>) {
-        let KvEvent::Changed(rows) = event;
-        let vars = rows_to_vars(rows);
-        if self.tab.read(cx).draft.vars != vars {
-            self.tab
-                .update(cx, |t, cx| t.edit(|d| d.vars = vars.clone(), cx));
-        }
-        let notes = duplicate_notes(&vars);
-        self.table.update(cx, |t, cx| t.set_annotations(notes, cx));
-    }
-
-    fn on_tab(
-        &mut self,
-        _: &Entity<RequestTab>,
-        event: &TabEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let TabEvent::DraftEdited | TabEvent::DraftReplaced = event {
-            let vars = self.tab.read(cx).draft.vars.clone();
-            if rows_to_vars(&self.table.read(cx).rows()) != vars {
-                let rows = vars_to_rows(&vars);
-                self.table.update(cx, |t, cx| t.set_rows(rows, window, cx));
+    pub fn new(tab: Entity<RequestTab>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let subs = vec![cx.subscribe(&tab, |_, _, event: &TabEvent, cx| {
+            if let TabEvent::DraftEdited | TabEvent::DraftReplaced = event {
+                cx.notify();
             }
-            let notes = duplicate_notes(&vars);
-            self.table.update(cx, |t, cx| t.set_annotations(notes, cx));
-        }
+        })];
+        Self { tab, _subs: subs }
     }
 }
 
 impl Render for VarsEditor {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div().size_full().child(self.table.clone())
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let danger = cx.theme().danger;
+        let vars = self.tab.read(cx).draft.vars.clone();
+        let notes = duplicate_notes(&vars);
+        let mut list = v_flex().gap_1();
+        if vars.is_empty() {
+            list = list.child(
+                div()
+                    .text_color(muted)
+                    .child("This request sets no variables"),
+            );
+        }
+        for (v, note) in vars.iter().zip(notes) {
+            let mut row = h_flex()
+                .gap_2()
+                .child(
+                    div()
+                        .w_48()
+                        .truncate()
+                        .child(SharedString::from(v.name.clone())),
+                )
+                .child(div().flex_1().truncate().child(shown_value(v)));
+            if let Some(n) = note {
+                row = row.child(div().text_color(danger).child(n));
+            }
+            list = list.child(row);
+        }
+        v_flex()
+            .size_full()
+            .p_2()
+            .gap_2()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_color(muted)
+                            .child("Set for this request only"),
+                    )
+                    .child(
+                        style::secondary("vars-open", "Open in Variables", ButtonSize::Small)
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(ShowVariables), cx)
+                            }),
+                    ),
+            )
+            .child(list)
     }
 }
 

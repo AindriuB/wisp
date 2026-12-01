@@ -1,0 +1,954 @@
+//! The Variables view's pure model: rows, the rule line, and the plan for an edit.
+//!
+//! Nothing here reads a keychain or a file. A secret's value is masked before it becomes row
+//! text, and a pending secret value lives only in a [`SecretValue`], whose `Debug` is redacted.
+
+use std::path::PathBuf;
+
+use wisp_core::request::{CollectionDefaults, Environment, FolderDefaults, Request, Var};
+use wisp_core::resolve::{Location, Scope, VarEntry, VarListing, VarRow, VarSource, list_vars};
+use wisp_storage::vault::{FailReason, LoadStatus, SecretValue};
+
+use crate::theme::ChipToken;
+use crate::ui::url_bar::location_text;
+use crate::vault::{EnvState, EnvStatus};
+
+/// The line above the list.
+pub const RULE_LINE: &str = "The closest value wins: request › folder › environment › collection";
+/// What stands in for a secret's value.
+pub const MASK: &str = "••••••••";
+/// The Secret checkbox's label.
+pub const SECRET_LABEL: &str = "Hidden on screen, never written to collection files or history";
+
+/// One folder between the collection root and the request.
+#[derive(Debug, Clone)]
+pub struct FolderSlot {
+    pub name: String,
+    pub dir: PathBuf,
+    pub defaults: FolderDefaults,
+}
+
+/// Where an environment's secrets are kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Store {
+    File,
+    Keychain,
+    /// Keychain mode with a leftover `<env>.secrets.toml`: the values are split.
+    Mixed,
+    /// Keychain mode that is not enabled for this collection yet: enabling it comes first.
+    Unbound,
+    /// Not loaded or fell back: secrets cannot be written.
+    Other,
+}
+
+impl Store {
+    pub fn of(status: Option<&EnvStatus>) -> Self {
+        match status.map(|s| &s.state) {
+            Some(EnvState::Loaded {
+                status: LoadStatus::File,
+                ..
+            }) => Self::File,
+            Some(EnvState::Loaded {
+                status: LoadStatus::Store { .. },
+                secrets_file: true,
+                ..
+            }) => Self::Mixed,
+            Some(EnvState::Loaded {
+                status: LoadStatus::Store { .. },
+                ..
+            }) => Self::Keychain,
+            Some(EnvState::Loaded {
+                status:
+                    LoadStatus::Failed {
+                        reason: FailReason::Unbound | FailReason::NoCollectionId,
+                    },
+                ..
+            }) => Self::Unbound,
+            _ => Self::Other,
+        }
+    }
+
+    /// The word shown after "kept in:".
+    pub fn text(self, status: Option<&EnvStatus>) -> String {
+        match self {
+            Self::File => "file".into(),
+            Self::Keychain => "Keychain".into(),
+            Self::Mixed => "mixed".into(),
+            Self::Unbound | Self::Other => {
+                status.map_or("not loaded", EnvStatus::mode_label).into()
+            }
+        }
+    }
+}
+
+/// "Secrets in <env> are kept in: <store>".
+pub fn store_line(env: &str, store_text: &str) -> String {
+    format!("Secrets in {env} are kept in: {store_text}")
+}
+
+/// Everything the view needs, owned, so a row never borrows the workspace. Holds the loaded
+/// environment, so it has no `Debug`: nothing may print it.
+#[derive(Clone)]
+pub struct Snapshot {
+    /// Empty for a scratch tab outside any collection.
+    pub root: PathBuf,
+    /// The request's tab title.
+    pub title: String,
+    pub request: Request,
+    /// Outermost first, as `Scope::folders`.
+    pub folders: Vec<FolderSlot>,
+    pub collection: CollectionDefaults,
+    pub env: Option<Environment>,
+    pub store: Store,
+}
+
+impl Snapshot {
+    pub fn scope(&self) -> Scope<'_> {
+        Scope {
+            collection: &self.collection,
+            folders: self.folders.iter().map(|f| &f.defaults).collect(),
+            environment: self.env.as_ref(),
+        }
+    }
+
+    pub fn listing(&self) -> VarListing {
+        list_vars(&self.request, &self.scope())
+    }
+
+    pub fn labels(&self) -> Labels {
+        Labels {
+            folders: self.folders.iter().map(|f| f.name.clone()).collect(),
+            env: self.env.as_ref().map(|e| e.name.clone()),
+            store: self.store,
+        }
+    }
+}
+
+/// The names a source chip can show.
+#[derive(Debug, Clone)]
+pub struct Labels {
+    pub folders: Vec<String>,
+    pub env: Option<String>,
+    pub store: Store,
+}
+
+impl Labels {
+    /// The chip text and token colour of `source`.
+    pub fn chip(&self, source: &VarSource) -> (String, ChipToken) {
+        let env = || self.env.clone().unwrap_or_else(|| "environment".into());
+        match source {
+            VarSource::Request => ("request".into(), ChipToken::Request),
+            VarSource::Folder(i) => (
+                self.folders
+                    .get(*i)
+                    .cloned()
+                    .unwrap_or_else(|| "folder".into()),
+                ChipToken::Folder,
+            ),
+            VarSource::Environment => (env(), ChipToken::Environment),
+            VarSource::Secret => (env(), ChipToken::Secret),
+            VarSource::Collection => ("collection".into(), ChipToken::Collection),
+        }
+    }
+
+    fn store_name(&self) -> &'static str {
+        match self.store {
+            Store::File => "file",
+            Store::Keychain | Store::Mixed => "Keychain",
+            Store::Unbound | Store::Other => "secret store",
+        }
+    }
+}
+
+/// One other layer that sets the name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayerView {
+    pub chip: String,
+    pub token: ChipToken,
+    /// Masked when the layer is a secret. Shown struck through.
+    pub text: String,
+}
+
+/// One row of the list. Holds no secret value: only the mask.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowView {
+    pub name: String,
+    /// The value that will be sent (the mask for a secret); empty when missing.
+    pub value: String,
+    pub chip: String,
+    pub token: ChipToken,
+    pub secret: bool,
+    /// "Keychain" or "file" for a secret.
+    pub store: Option<&'static str>,
+    pub missing: bool,
+    pub layers: Vec<LayerView>,
+    pub used_at: Vec<String>,
+    /// Set by the view when an edit is pending.
+    pub unsaved: bool,
+}
+
+fn shown(e: &VarEntry) -> String {
+    if e.secret {
+        MASK.into()
+    } else {
+        e.sent.clone().unwrap_or_else(|| e.raw.clone())
+    }
+}
+
+fn layer(labels: &Labels, e: &VarEntry) -> LayerView {
+    let (chip, token) = labels.chip(&e.source);
+    LayerView {
+        chip,
+        token,
+        text: if e.secret { MASK.into() } else { e.raw.clone() },
+    }
+}
+
+pub fn row_view(row: &VarRow, labels: &Labels) -> RowView {
+    let (value, chip, token, secret) = match &row.winner {
+        Some(w) => {
+            let (chip, token) = labels.chip(&w.source);
+            (shown(w), chip, token, w.secret)
+        }
+        None => (String::new(), "missing".into(), ChipToken::Request, false),
+    };
+    RowView {
+        name: row.name.clone(),
+        value,
+        chip,
+        token,
+        secret,
+        store: if row
+            .winner
+            .as_ref()
+            .is_some_and(|w| w.source == VarSource::Secret)
+        {
+            Some(labels.store_name())
+        } else {
+            None
+        },
+        missing: row.winner.is_none(),
+        layers: row.shadowed.iter().map(|s| layer(labels, s)).collect(),
+        used_at: row.used_at.iter().map(used_text).collect(),
+        unsaved: false,
+    }
+}
+
+fn used_text(l: &Location) -> String {
+    location_text(l)
+}
+
+/// The rows split for the view: used (including missing) first, then set-but-unused.
+pub fn split_rows(listing: &VarListing, labels: &Labels) -> (Vec<RowView>, Vec<RowView>) {
+    let (used, unused): (Vec<&VarRow>, Vec<&VarRow>) =
+        listing.rows.iter().partition(|r| !r.used_at.is_empty());
+    (
+        used.into_iter().map(|r| row_view(r, labels)).collect(),
+        unused.into_iter().map(|r| row_view(r, labels)).collect(),
+    )
+}
+
+/// "Show everything in <env>": every variable and secret of the environment.
+pub fn everything(env: &Environment, labels: &Labels) -> Vec<RowView> {
+    let mk = |v: &Var, secret: bool| RowView {
+        name: v.name.clone(),
+        value: if secret { MASK.into() } else { v.value.clone() },
+        chip: env.name.clone(),
+        token: if secret {
+            ChipToken::Secret
+        } else {
+            ChipToken::Environment
+        },
+        secret,
+        store: secret.then(|| labels.store_name()),
+        missing: false,
+        layers: Vec::new(),
+        used_at: Vec::new(),
+        unsaved: false,
+    };
+    env.vars
+        .iter()
+        .map(|v| mk(v, false))
+        .chain(env.secrets.iter().map(|v| mk(v, true)))
+        .collect()
+}
+
+// ---- editing ----
+
+/// Where a changed value is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    Environment,
+    Request,
+    /// Index into `Snapshot::folders`.
+    Folder(usize),
+    Collection,
+}
+
+/// The places to offer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaceChoices {
+    pub primary: Vec<Place>,
+    /// "More places: folder, collection".
+    pub more: Vec<Place>,
+    /// Said beside the choice when it is limited.
+    pub note: Option<&'static str>,
+}
+
+pub const SECRET_PLACE_NOTE: &str = "Secrets are kept per environment, so this is the only place.";
+
+pub fn place_choices(secret: bool, folders: usize) -> PlaceChoices {
+    if secret {
+        return PlaceChoices {
+            primary: vec![Place::Environment],
+            more: Vec::new(),
+            note: Some(SECRET_PLACE_NOTE),
+        };
+    }
+    PlaceChoices {
+        primary: vec![Place::Environment, Place::Request],
+        more: (0..folders)
+            .map(Place::Folder)
+            .chain(std::iter::once(Place::Collection))
+            .collect(),
+        note: None,
+    }
+}
+
+pub fn place_label(place: Place, env: &str, folders: &[String]) -> String {
+    match place {
+        Place::Environment => format!("every request in {env}"),
+        Place::Request => "only this request".into(),
+        Place::Folder(i) => format!("folder {}", folders.get(i).map_or("?", String::as_str)),
+        Place::Collection => "the whole collection".into(),
+    }
+}
+
+/// The file a plain value lands in, for the "written in plain text" confirmation.
+pub fn place_file(place: Place, env: &str, folders: &[String]) -> String {
+    match place {
+        Place::Environment => format!("environments/{env}.toml"),
+        Place::Request => "the request file".into(),
+        Place::Folder(i) => format!("{}/folder.toml", folders.get(i).map_or("?", String::as_str)),
+        Place::Collection => "collection.toml".into(),
+    }
+}
+
+/// The confirmation shown in place when Secret is unchecked.
+pub fn plain_confirm(file: &str) -> String {
+    format!("This value will be written to {file} in plain text")
+}
+
+/// True while unchecking Secret still waits for the user's confirmation.
+pub fn needs_plain_confirm(was_secret: bool, now_secret: bool, confirmed: bool) -> bool {
+    was_secret && !now_secret && !confirmed
+}
+
+/// One pending edit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Edit {
+    pub name: String,
+    pub value: SecretValue,
+    pub secret: bool,
+    pub place: Place,
+    /// Remove the environment variable or secret instead of setting it.
+    pub delete: bool,
+}
+
+impl Edit {
+    /// A secret always lands in the environment.
+    pub fn normalised(mut self) -> Self {
+        self.name = self.name.trim().to_string();
+        if self.secret {
+            self.place = Place::Environment;
+        }
+        self
+    }
+
+    pub fn validate(&self, has_env: bool) -> Result<(), &'static str> {
+        if self.name.is_empty() {
+            return Err("Enter a variable name");
+        }
+        if self.name.starts_with('$') || self.name.contains(['{', '}']) {
+            return Err("A variable name cannot start with $ or contain braces");
+        }
+        if !has_env && (self.secret || self.place == Place::Environment) {
+            return Err("Select an environment first");
+        }
+        Ok(())
+    }
+}
+
+/// Which environment layers already hold the name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Existing {
+    pub env_var: bool,
+    pub env_secret: bool,
+}
+
+pub fn existing(env: Option<&Environment>, name: &str) -> Existing {
+    env.map_or_else(Existing::default, |e| Existing {
+        env_var: e.vars.iter().any(|v| v.name == name),
+        env_secret: e.secrets.iter().any(|v| v.name == name),
+    })
+}
+
+/// One write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Op {
+    SetSecret {
+        name: String,
+        value: SecretValue,
+    },
+    DeleteSecret {
+        name: String,
+    },
+    SetEnvVar {
+        name: String,
+        value: String,
+    },
+    RemoveEnvVar {
+        name: String,
+    },
+    SetFolderVar {
+        folder: usize,
+        name: String,
+        value: String,
+    },
+    SetCollectionVar {
+        name: String,
+        value: String,
+    },
+    SetRequestVar {
+        name: String,
+        value: String,
+    },
+}
+
+/// The writes for `edit`, in the order that never loses a value: the layer that gains the value
+/// is written before the layer that loses it.
+pub fn plan(edit: &Edit, ex: &Existing) -> Vec<Op> {
+    let edit = edit.clone().normalised();
+    let name = edit.name.clone();
+    let text = edit.value.expose().to_string();
+    if edit.delete {
+        return if edit.secret {
+            vec![Op::DeleteSecret { name }]
+        } else {
+            vec![Op::RemoveEnvVar { name }]
+        };
+    }
+    if edit.secret {
+        let mut ops = vec![Op::SetSecret {
+            name: name.clone(),
+            value: edit.value,
+        }];
+        if ex.env_var {
+            ops.push(Op::RemoveEnvVar { name });
+        }
+        return ops;
+    }
+    match edit.place {
+        Place::Environment => {
+            let mut ops = vec![Op::SetEnvVar {
+                name: name.clone(),
+                value: text,
+            }];
+            if ex.env_secret {
+                ops.push(Op::DeleteSecret { name });
+            }
+            ops
+        }
+        Place::Request => vec![Op::SetRequestVar { name, value: text }],
+        Place::Folder(folder) => vec![Op::SetFolderVar {
+            folder,
+            name,
+            value: text,
+        }],
+        Place::Collection => vec![Op::SetCollectionVar { name, value: text }],
+    }
+}
+
+/// Where writes go. Each method is one existing storage or vault call.
+pub trait Backend {
+    fn set_secret(&mut self, name: &str, value: &SecretValue) -> Result<(), String>;
+    fn delete_secret(&mut self, name: &str) -> Result<(), String>;
+    fn set_env_var(&mut self, name: &str, value: &str) -> Result<(), String>;
+    fn remove_env_var(&mut self, name: &str) -> Result<(), String>;
+    fn set_folder_var(&mut self, folder: usize, name: &str, value: &str) -> Result<(), String>;
+    fn set_collection_var(&mut self, name: &str, value: &str) -> Result<(), String>;
+    fn set_request_var(&mut self, name: &str, value: &str) -> Result<(), String>;
+}
+
+/// How far a run got.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Applied {
+    pub done: usize,
+    pub error: Option<String>,
+}
+
+/// Run `ops` in order and stop at the first failure.
+pub fn apply(ops: &[Op], b: &mut dyn Backend) -> Applied {
+    for (i, op) in ops.iter().enumerate() {
+        let r = match op {
+            Op::SetSecret { name, value } => b.set_secret(name, value),
+            Op::DeleteSecret { name } => b.delete_secret(name),
+            Op::SetEnvVar { name, value } => b.set_env_var(name, value),
+            Op::RemoveEnvVar { name } => b.remove_env_var(name),
+            Op::SetFolderVar {
+                folder,
+                name,
+                value,
+            } => b.set_folder_var(*folder, name, value),
+            Op::SetCollectionVar { name, value } => b.set_collection_var(name, value),
+            Op::SetRequestVar { name, value } => b.set_request_var(name, value),
+        };
+        if let Err(e) = r {
+            return Applied {
+                done: i,
+                error: Some(e),
+            };
+        }
+    }
+    Applied {
+        done: ops.len(),
+        error: None,
+    }
+}
+
+/// How far a run of several edits got.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunResult {
+    /// Edits fully written, from the front.
+    pub saved: usize,
+    /// The edit that failed and why; nothing after it ran.
+    pub error: Option<(String, String)>,
+}
+
+/// Run every edit's plan in order and stop at the first failure. Which environment layers hold
+/// a name is tracked as the writes land, so a later edit plans against the new state.
+pub fn run_edits(edits: &[Edit], env: Option<&Environment>, b: &mut dyn Backend) -> RunResult {
+    let mut vars: Vec<String> = env.map_or_else(Vec::new, |e| {
+        e.vars.iter().map(|v| v.name.clone()).collect()
+    });
+    let mut secrets: Vec<String> = env.map_or_else(Vec::new, |e| {
+        e.secrets.iter().map(|v| v.name.clone()).collect()
+    });
+    for (i, edit) in edits.iter().enumerate() {
+        let name = edit.name.trim();
+        let ex = Existing {
+            env_var: vars.iter().any(|n| n == name),
+            env_secret: secrets.iter().any(|n| n == name),
+        };
+        let ops = plan(edit, &ex);
+        let applied = apply(&ops, b);
+        for op in &ops[..applied.done] {
+            match op {
+                Op::SetSecret { name, .. } => secrets.push(name.clone()),
+                Op::DeleteSecret { name } => secrets.retain(|n| n != name),
+                Op::SetEnvVar { name, .. } => vars.push(name.clone()),
+                Op::RemoveEnvVar { name } => vars.retain(|n| n != name),
+                _ => {}
+            }
+        }
+        if let Some(e) = applied.error {
+            return RunResult {
+                saved: i,
+                error: Some((name.to_string(), e)),
+            };
+        }
+    }
+    RunResult {
+        saved: edits.len(),
+        error: None,
+    }
+}
+
+/// Set `name` to `value` in `vars`: replace the first match, else append.
+pub fn set_var(vars: &mut Vec<Var>, name: &str, value: &str) {
+    match vars.iter_mut().find(|v| v.name == name) {
+        Some(v) => v.value = value.to_string(),
+        None => vars.push(Var {
+            name: name.to_string(),
+            value: value.to_string(),
+        }),
+    }
+}
+
+pub fn remove_var(vars: &mut Vec<Var>, name: &str) {
+    vars.retain(|v| v.name != name);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wisp_core::request::{Auth, KeyValue};
+
+    const SECRET: &str = "s3cret-sentinel-9";
+
+    fn var(n: &str, v: &str) -> Var {
+        Var {
+            name: n.into(),
+            value: v.into(),
+        }
+    }
+
+    fn snapshot() -> Snapshot {
+        let request = Request {
+            url: "{{host}}/{{token}}/{{nope}}".into(),
+            headers: vec![KeyValue {
+                name: "X".into(),
+                value: "{{region}}".into(),
+                enabled: true,
+            }],
+            vars: vec![var("region", "eu")],
+            ..Request::default()
+        };
+        let folder = FolderDefaults {
+            vars: vec![var("host", "folder-host")],
+            headers: Vec::new(),
+            auth: Auth::Inherit,
+            order: Vec::new(),
+        };
+        let collection = CollectionDefaults {
+            vars: vec![var("host", "coll-host"), var("spare", "x")],
+            ..CollectionDefaults::default()
+        };
+        Snapshot {
+            root: PathBuf::from("/r"),
+            title: "Get user".into(),
+            request,
+            folders: vec![FolderSlot {
+                name: "api".into(),
+                dir: PathBuf::from("/r/api"),
+                defaults: folder,
+            }],
+            collection,
+            env: Some(Environment {
+                name: "dev".into(),
+                vars: vec![var("host", "env-host")],
+                secrets: vec![var("token", SECRET)],
+            }),
+            store: Store::Keychain,
+        }
+    }
+
+    fn rows() -> (Vec<RowView>, Vec<RowView>) {
+        let s = snapshot();
+        split_rows(&s.listing(), &s.labels())
+    }
+
+    fn find<'a>(rows: &'a [RowView], n: &str) -> &'a RowView {
+        rows.iter().find(|r| r.name == n).unwrap()
+    }
+
+    #[test]
+    fn the_rule_line_reads_exactly() {
+        assert_eq!(
+            RULE_LINE,
+            "The closest value wins: request › folder › environment › collection"
+        );
+    }
+
+    #[test]
+    fn a_row_shows_the_winning_value_and_its_source_chip() {
+        let (used, _) = rows();
+        let host = find(&used, "host");
+        assert_eq!(host.value, "folder-host");
+        assert_eq!(host.chip, "api");
+        assert_eq!(host.token, ChipToken::Folder);
+        let region = find(&used, "region");
+        assert_eq!(
+            (region.chip.as_str(), region.token),
+            ("request", ChipToken::Request)
+        );
+    }
+
+    #[test]
+    fn a_secret_row_is_masked_with_its_store() {
+        let (used, _) = rows();
+        let t = find(&used, "token");
+        assert!(t.secret);
+        assert_eq!(t.value, MASK);
+        assert_eq!(t.store, Some("Keychain"));
+        assert_eq!(t.chip, "dev");
+        assert_eq!(t.token, ChipToken::Secret);
+    }
+
+    #[test]
+    fn a_missing_name_is_a_missing_row() {
+        let (used, _) = rows();
+        let n = find(&used, "nope");
+        assert!(n.missing);
+        assert_eq!(n.value, "");
+    }
+
+    #[test]
+    fn set_but_unused_names_are_split_out() {
+        let (used, unused) = rows();
+        assert!(used.iter().all(|r| r.name != "spare"));
+        assert_eq!(unused.len(), 1);
+        assert_eq!(unused[0].name, "spare");
+    }
+
+    #[test]
+    fn an_expanded_row_lists_the_shadowed_layers_and_uses() {
+        let (used, _) = rows();
+        let host = find(&used, "host");
+        let chips: Vec<_> = host.layers.iter().map(|l| l.chip.as_str()).collect();
+        assert_eq!(chips, ["dev", "collection"]);
+        assert_eq!(host.layers[0].text, "env-host");
+        assert_eq!(host.used_at, ["URL"]);
+    }
+
+    #[test]
+    fn a_shadowed_secret_is_masked() {
+        let mut s = snapshot();
+        s.request.vars.push(var("token", "request-token"));
+        let (used, _) = split_rows(&s.listing(), &s.labels());
+        let t = find(&used, "token");
+        assert_eq!(t.value, "request-token");
+        assert_eq!(t.layers[0].text, MASK);
+    }
+
+    #[test]
+    fn no_row_text_holds_the_secret() {
+        let s = snapshot();
+        let (used, unused) = split_rows(&s.listing(), &s.labels());
+        let all = everything(s.env.as_ref().unwrap(), &s.labels());
+        let text = format!("{used:?}{unused:?}{all:?}");
+        assert!(!text.contains(SECRET), "{text}");
+        assert!(text.contains(MASK));
+    }
+
+    #[test]
+    fn show_everything_lists_variables_and_masked_secrets() {
+        let s = snapshot();
+        let all = everything(s.env.as_ref().unwrap(), &s.labels());
+        assert_eq!(all.len(), 2);
+        assert_eq!(find(&all, "host").value, "env-host");
+        assert_eq!(find(&all, "token").value, MASK);
+        assert!(find(&all, "token").secret);
+    }
+
+    #[test]
+    fn a_secret_limits_the_choice_to_the_environment() {
+        let c = place_choices(true, 2);
+        assert_eq!(c.primary, [Place::Environment]);
+        assert!(c.more.is_empty());
+        assert_eq!(c.note, Some(SECRET_PLACE_NOTE));
+        let c = place_choices(false, 2);
+        assert_eq!(c.primary, [Place::Environment, Place::Request]);
+        assert_eq!(
+            c.more,
+            [Place::Folder(0), Place::Folder(1), Place::Collection]
+        );
+        assert_eq!(c.note, None);
+    }
+
+    fn edit(secret: bool, place: Place) -> Edit {
+        Edit {
+            name: "k".into(),
+            value: SecretValue::new(SECRET),
+            secret,
+            place,
+            delete: false,
+        }
+    }
+
+    #[test]
+    fn a_delete_removes_from_the_layer_it_names() {
+        let mut e = edit(true, Place::Environment);
+        e.delete = true;
+        assert!(matches!(
+            plan(&e, &Existing::default())[..],
+            [Op::DeleteSecret { .. }]
+        ));
+        e.secret = false;
+        assert!(matches!(
+            plan(&e, &Existing::default())[..],
+            [Op::RemoveEnvVar { .. }]
+        ));
+    }
+
+    #[test]
+    fn a_secret_edit_is_forced_into_the_environment() {
+        let e = edit(true, Place::Collection).normalised();
+        assert_eq!(e.place, Place::Environment);
+    }
+
+    #[test]
+    fn plan_per_scope_choice() {
+        let none = Existing::default();
+        let plain = |p| plan(&edit(false, p), &none);
+        assert!(matches!(
+            plain(Place::Environment)[..],
+            [Op::SetEnvVar { .. }]
+        ));
+        assert!(matches!(
+            plain(Place::Request)[..],
+            [Op::SetRequestVar { .. }]
+        ));
+        assert!(matches!(
+            plain(Place::Folder(1))[..],
+            [Op::SetFolderVar { folder: 1, .. }]
+        ));
+        assert!(matches!(
+            plain(Place::Collection)[..],
+            [Op::SetCollectionVar { .. }]
+        ));
+    }
+
+    #[test]
+    fn plain_to_secret_writes_the_store_first_and_removes_the_file_value_second() {
+        let ex = Existing {
+            env_var: true,
+            env_secret: false,
+        };
+        let ops = plan(&edit(true, Place::Request), &ex);
+        assert!(matches!(ops[0], Op::SetSecret { .. }));
+        assert!(matches!(ops[1], Op::RemoveEnvVar { .. }));
+        assert_eq!(ops.len(), 2);
+    }
+
+    #[test]
+    fn secret_to_plain_writes_the_file_first_and_deletes_the_secret_second() {
+        let ex = Existing {
+            env_var: false,
+            env_secret: true,
+        };
+        let ops = plan(&edit(false, Place::Environment), &ex);
+        assert!(matches!(ops[0], Op::SetEnvVar { .. }));
+        assert!(matches!(ops[1], Op::DeleteSecret { .. }));
+    }
+
+    #[derive(Default)]
+    struct Log {
+        calls: Vec<String>,
+        fail_on: Option<&'static str>,
+    }
+
+    impl Log {
+        fn hit(&mut self, c: &str) -> Result<(), String> {
+            self.calls.push(c.into());
+            if self.fail_on == Some(c) {
+                Err(format!("{c} failed"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl Backend for Log {
+        fn set_secret(&mut self, _: &str, _: &SecretValue) -> Result<(), String> {
+            self.hit("set_secret")
+        }
+        fn delete_secret(&mut self, _: &str) -> Result<(), String> {
+            self.hit("delete_secret")
+        }
+        fn set_env_var(&mut self, _: &str, _: &str) -> Result<(), String> {
+            self.hit("set_env_var")
+        }
+        fn remove_env_var(&mut self, _: &str) -> Result<(), String> {
+            self.hit("remove_env_var")
+        }
+        fn set_folder_var(&mut self, _: usize, _: &str, _: &str) -> Result<(), String> {
+            self.hit("set_folder_var")
+        }
+        fn set_collection_var(&mut self, _: &str, _: &str) -> Result<(), String> {
+            self.hit("set_collection_var")
+        }
+        fn set_request_var(&mut self, _: &str, _: &str) -> Result<(), String> {
+            self.hit("set_request_var")
+        }
+    }
+
+    #[test]
+    fn plain_to_secret_runs_in_order() {
+        let ex = Existing {
+            env_var: true,
+            env_secret: false,
+        };
+        let mut log = Log::default();
+        let r = apply(&plan(&edit(true, Place::Environment), &ex), &mut log);
+        assert_eq!(
+            r,
+            Applied {
+                done: 2,
+                error: None
+            }
+        );
+        assert_eq!(log.calls, ["set_secret", "remove_env_var"]);
+    }
+
+    #[test]
+    fn a_failed_secret_write_stops_before_the_plain_value_is_removed() {
+        let ex = Existing {
+            env_var: true,
+            env_secret: false,
+        };
+        let mut log = Log {
+            fail_on: Some("set_secret"),
+            ..Log::default()
+        };
+        let r = apply(&plan(&edit(true, Place::Environment), &ex), &mut log);
+        assert_eq!(r.done, 0);
+        assert_eq!(r.error.as_deref(), Some("set_secret failed"));
+        assert_eq!(log.calls, ["set_secret"], "the plain value must stay");
+    }
+
+    #[test]
+    fn unchecking_secret_asks_first_and_names_the_file() {
+        assert!(needs_plain_confirm(true, false, false));
+        assert!(!needs_plain_confirm(true, false, true));
+        assert!(!needs_plain_confirm(false, false, false));
+        assert!(!needs_plain_confirm(true, true, false));
+        let folders = ["api".to_string()];
+        assert_eq!(
+            plain_confirm(&place_file(Place::Environment, "dev", &folders)),
+            "This value will be written to environments/dev.toml in plain text"
+        );
+        assert_eq!(
+            place_file(Place::Folder(0), "dev", &folders),
+            "api/folder.toml"
+        );
+    }
+
+    #[test]
+    fn validation_catches_blank_names_and_a_missing_environment() {
+        let mut e = edit(false, Place::Request);
+        e.name = "  ".into();
+        assert!(e.clone().normalised().validate(true).is_err());
+        let e = edit(true, Place::Environment);
+        assert!(e.validate(false).is_err());
+        assert!(e.validate(true).is_ok());
+        assert!(edit(false, Place::Request).validate(false).is_ok());
+    }
+
+    #[test]
+    fn the_store_line_and_mixed_state() {
+        assert_eq!(
+            store_line("dev", &Store::Mixed.text(None)),
+            "Secrets in dev are kept in: mixed"
+        );
+        assert_eq!(Store::Keychain.text(None), "Keychain");
+        assert_eq!(Store::of(None), Store::Other);
+    }
+
+    #[test]
+    fn set_var_replaces_or_appends() {
+        let mut v = vec![var("a", "1")];
+        set_var(&mut v, "a", "2");
+        set_var(&mut v, "b", "3");
+        assert_eq!(v, vec![var("a", "2"), var("b", "3")]);
+        remove_var(&mut v, "a");
+        assert_eq!(v, vec![var("b", "3")]);
+    }
+
+    #[test]
+    fn a_pending_edit_debug_never_prints_the_value() {
+        let e = edit(true, Place::Environment);
+        let ops = plan(&e, &Existing::default());
+        assert!(!format!("{e:?}{ops:?}").contains(SECRET));
+    }
+}
