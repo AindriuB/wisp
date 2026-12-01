@@ -2,6 +2,9 @@
 
 use wisp_core::Header;
 
+pub(crate) mod editor;
+pub(crate) mod syntax;
+
 pub const PRETTY_LIMIT: u64 = 5 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -2,12 +2,13 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, AppContext as _, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Hsla,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement, PromptLevel, Render,
-    SharedString, StatefulInteractiveElement as _, Styled, Subscription, Window, div, px,
+    AnyElement, AppContext as _, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement, Render, SharedString,
+    StatefulInteractiveElement as _, Styled, Subscription, Window, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -15,13 +16,17 @@ use gpui_component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::select::{Select, SelectEvent, SelectState};
 use gpui_component::tooltip::Tooltip;
-use gpui_component::{ActiveTheme as _, IndexPath, Sizable as _};
+use gpui_component::{ActiveTheme as _, Icon, IconName, IndexPath, Sizable as _};
 use wisp_core::Method;
 use wisp_storage::collection::Node;
 use wisp_storage::ops;
 
 use crate::actions::{OpenCollection, OpenPalette, palette_hint};
+use crate::theme::MethodToken;
 use crate::ui::collections::{CloseRequested, CollectionSwitcher};
+use crate::ui::style::{
+    self, ButtonSize, ConfirmInPlace, Disarm, Press, destructive, icon_button, secondary,
+};
 use crate::workspace::{Workspace, WorkspaceEvent, confirmed_open};
 
 const NO_ENV: &str = "No environment";
@@ -51,6 +56,61 @@ fn method_label(m: Method) -> &'static str {
         Method::Delete => "DELETE",
         Method::Head => "HEAD",
         Method::Options => "OPTIONS",
+    }
+}
+
+/// The theme token that colours a method label.
+fn method_token(m: Method) -> MethodToken {
+    match m {
+        Method::Get => MethodToken::Get,
+        Method::Post => MethodToken::Post,
+        Method::Put => MethodToken::Put,
+        Method::Patch => MethodToken::Patch,
+        Method::Delete => MethodToken::Delete,
+        Method::Head => MethodToken::Head,
+        Method::Options => MethodToken::Options,
+    }
+}
+
+/// Where the header's "New request" and "New folder" create: the selected
+/// folder, the folder holding the selected request, or the collection root.
+fn create_target(nodes: &[Node], selected: Option<&Path>) -> PathBuf {
+    let Some(sel) = selected else {
+        return PathBuf::new();
+    };
+    if folder_paths(nodes).iter().any(|f| f == sel) {
+        sel.to_path_buf()
+    } else {
+        sel.parent().map(Path::to_path_buf).unwrap_or_default()
+    }
+}
+
+/// Escape cancels any pending panel (including a delete confirmation).
+/// Returns whether it did.
+fn cancel_on_escape(key: &str, pending: &mut Option<Pending>) -> bool {
+    if key == "escape" && pending.is_some() {
+        *pending = None;
+        true
+    } else {
+        false
+    }
+}
+
+/// Press of the in-place delete button. `Some((root, path))` when the second
+/// press says to run the deletion.
+fn press_delete(pending: &mut Option<Pending>, now: Instant) -> Option<(PathBuf, PathBuf)> {
+    let Some(Pending::Delete {
+        root,
+        path,
+        confirm,
+        ..
+    }) = pending
+    else {
+        return None;
+    };
+    match confirm.press(now) {
+        Press::Armed => None,
+        Press::Run => Some((root.clone(), path.clone())),
     }
 }
 
@@ -224,6 +284,14 @@ enum Pending {
         path: PathBuf,
         targets: Vec<PathBuf>,
     },
+    /// Delete confirmation, shown in place of a modal prompt.
+    Delete {
+        /// The collection the confirmation was raised for.
+        root: PathBuf,
+        path: PathBuf,
+        message: String,
+        confirm: ConfirmInPlace,
+    },
 }
 
 pub struct Sidebar {
@@ -276,6 +344,18 @@ impl Sidebar {
             },
         ));
         let focus = cx.focus_handle();
+        {
+            let this = cx.entity().downgrade();
+            subs.push(window.on_focus_out(&focus, cx, move |_, _, cx| {
+                let _ = this.update(cx, |s, cx| {
+                    if let Some(Pending::Delete { confirm, .. }) = &mut s.pending {
+                        confirm.disarm(Disarm::FocusLost);
+                        s.pending = None;
+                        cx.notify();
+                    }
+                });
+            }));
+        }
         let mut this = Self {
             workspace,
             switcher,
@@ -380,11 +460,13 @@ impl Sidebar {
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
-        if let Some(p) = &self.pending {
-            if ev.keystroke.key == "escape"
-                && matches!(p, Pending::Text { .. } | Pending::Move { .. })
+        if self.pending.is_some() {
+            if let Some(Pending::Delete { confirm, .. }) = &mut self.pending
+                && ev.keystroke.key == "escape"
             {
-                self.pending = None;
+                confirm.disarm(Disarm::Escape);
+            }
+            if cancel_on_escape(&ev.keystroke.key, &mut self.pending) {
                 cx.notify();
             }
             return;
@@ -451,6 +533,22 @@ impl Sidebar {
             _sub: sub,
         });
         cx.notify();
+    }
+
+    /// Header buttons: create in the selected folder, or at the root.
+    fn begin_create(&mut self, folder: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let dir = self
+            .workspace
+            .read(cx)
+            .active_collection()
+            .map(|c| create_target(&c.tree.nodes, self.selected.as_deref()))
+            .unwrap_or_default();
+        let op = if folder {
+            TextOp::NewFolder(dir)
+        } else {
+            TextOp::NewRequest(dir)
+        };
+        self.begin_text(op, String::new(), window, cx);
     }
 
     fn begin_move(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -548,18 +646,13 @@ impl Sidebar {
         cx.notify();
     }
 
-    fn method_colour(m: Method, cx: &Context<Self>) -> Hsla {
-        let t = cx.theme();
-        match m {
-            Method::Get => t.success,
-            Method::Post => t.warning,
-            Method::Put | Method::Patch => t.info,
-            Method::Delete => t.danger,
-            Method::Head | Method::Options => t.muted_foreground,
-        }
-    }
-
-    fn render_row(&self, row: &Row, active: Option<&Path>, cx: &mut Context<Self>) -> AnyElement {
+    fn render_row(
+        &self,
+        row: &Row,
+        active: Option<&Path>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let selected = self.selected.as_deref() == Some(row.path.as_path());
         let is_active = active == Some(row.path.as_path());
         let theme = cx.theme();
@@ -569,6 +662,7 @@ impl Sidebar {
             theme.muted_foreground,
             theme.ring,
         );
+        let focused = self.focus.is_focused(window);
         let id: SharedString = format!("row-{}", row.path.display()).into();
         let base = div()
             .id(id)
@@ -583,7 +677,8 @@ impl Sidebar {
             .border_l_2()
             .border_color(gpui::transparent_black())
             .hover(move |s| s.bg(hover))
-            .when(selected, |d| d.bg(hover).border_color(ring))
+            .when(selected, |d| d.bg(active_bg).border_color(ring))
+            .when(selected && focused, |d| d.border_1().border_color(ring))
             .when(is_active, |d| d.bg(active_bg));
         let row_c = row.clone();
         let this = cx.entity().downgrade();
@@ -644,7 +739,7 @@ impl Sidebar {
             }
             RowKind::Request { name, method } => {
                 let (path, name_c) = (row.path.clone(), name.clone());
-                let colour = Self::method_colour(*method, cx);
+                let colour = style::method_color(method_token(*method), cx);
                 let el = base
                     .child(
                         div()
@@ -715,6 +810,7 @@ impl Sidebar {
         }
     }
 
+    /// Shows the in-place delete confirmation for `path`.
     fn confirm_delete(
         &mut self,
         path: &Path,
@@ -723,29 +819,36 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let message = delete_message(name, items);
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            "Delete from disk?",
-            Some(&message),
-            &["Delete", "Cancel"],
-            cx,
-        );
-        let path = path.to_path_buf();
-        // The collection the prompt was raised for, not whichever is active after it.
-        let root = self.root(cx);
-        cx.spawn(async move |this, cx| {
-            let confirmed = matches!(answer.await, Ok(0));
-            let _ = this.update(cx, |this, cx| {
-                let ix = root
-                    .as_deref()
-                    .and_then(|r| this.workspace.read(cx).coll_ix(r));
-                if let (Some(_), Some(root)) = (confirmed_open(confirmed, ix), root) {
-                    this.delete(&root, &path, cx);
-                }
-            });
-        })
-        .detach();
+        // The collection the confirmation is raised for, not whichever is active after it.
+        let Some(root) = self.root(cx) else { return };
+        self.pending = Some(Pending::Delete {
+            root,
+            path: path.to_path_buf(),
+            message: delete_message(name, items),
+            confirm: ConfirmInPlace::new(),
+        });
+        // Escape and focus loss are read from the sidebar.
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn press_delete(&mut self, cx: &mut Context<Self>) {
+        let Some((root, path)) = press_delete(&mut self.pending, Instant::now()) else {
+            // Armed: repaint now and again once the timeout has passed.
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(style::CONFIRM_TIMEOUT).await;
+                let _ = this.update(cx, |_, cx| cx.notify());
+            })
+            .detach();
+            cx.notify();
+            return;
+        };
+        self.pending = None;
+        let ix = self.workspace.read(cx).coll_ix(&root);
+        if confirmed_open(true, ix).is_some() {
+            self.delete(&root, &path, cx);
+        }
+        cx.notify();
     }
 
     /// Delete confirmation for a folder, looking up its name and item count.
@@ -812,6 +915,35 @@ impl Sidebar {
                     )
                     .into_any_element()
             }
+            Pending::Delete {
+                message, confirm, ..
+            } => {
+                let label = confirm.label("Delete", "Click to confirm", Instant::now());
+                panel
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(message.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_1()
+                            .child(
+                                destructive("sidebar-delete", label, ButtonSize::Small)
+                                    .on_click(cx.listener(|this, _, _, cx| this.press_delete(cx))),
+                            )
+                            .child(
+                                secondary("sidebar-delete-cancel", "Cancel", ButtonSize::Small)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pending = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            }
             Pending::Move { path, targets } => {
                 let mut panel = panel.child(
                     div()
@@ -848,7 +980,7 @@ impl Sidebar {
 }
 
 impl Render for Sidebar {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ws = self.workspace.read(cx);
         let open = ws.active_collection().is_some();
         let error = ws.active_collection().and_then(|c| c.error.clone());
@@ -865,6 +997,22 @@ impl Render for Sidebar {
             .border_b_1()
             .border_color(border)
             .child(div().flex_1().child(Select::new(&self.env).small()))
+            .when(open, |h| {
+                h.child(
+                    icon_button("sidebar-new-request", IconName::Plus, "New request", None)
+                        .icon(Icon::empty().path("icons/file-plus.svg"))
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.begin_create(false, window, cx)),
+                        ),
+                )
+                .child(
+                    icon_button("sidebar-new-folder", IconName::Plus, "New folder", None)
+                        .icon(Icon::empty().path("icons/folder-plus.svg"))
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.begin_create(true, window, cx)),
+                        ),
+                )
+            })
             .child(
                 Button::new("sidebar-palette")
                     .small()
@@ -897,7 +1045,7 @@ impl Render for Sidebar {
             }
             let rows = self.rows(cx);
             for row in &rows {
-                body = body.child(self.render_row(row, active_path.as_deref(), cx));
+                body = body.child(self.render_row(row, active_path.as_deref(), window, cx));
             }
         }
         let this = cx.entity().downgrade();
@@ -1088,6 +1236,70 @@ mod tests {
         assert_eq!(step(Some(2), 3, 1), Some(2));
         assert_eq!(step(Some(0), 3, -1), Some(0));
         assert_eq!(step(Some(1), 3, 1), Some(2));
+    }
+
+    #[test]
+    fn every_method_has_its_own_token() {
+        let all = [
+            (Method::Get, MethodToken::Get),
+            (Method::Post, MethodToken::Post),
+            (Method::Put, MethodToken::Put),
+            (Method::Patch, MethodToken::Patch),
+            (Method::Delete, MethodToken::Delete),
+            (Method::Head, MethodToken::Head),
+            (Method::Options, MethodToken::Options),
+        ];
+        for (m, t) in all {
+            assert_eq!(method_token(m), t, "{m:?}");
+        }
+    }
+
+    fn delete_pending() -> Option<Pending> {
+        Some(Pending::Delete {
+            root: "/c".into(),
+            path: "ping.toml".into(),
+            message: delete_message("Ping", None),
+            confirm: ConfirmInPlace::new(),
+        })
+    }
+
+    #[test]
+    fn delete_arms_on_the_first_press_and_runs_on_the_second() {
+        let t = Instant::now();
+        let mut p = delete_pending();
+        assert_eq!(press_delete(&mut p, t), None);
+        assert!(p.is_some());
+        assert_eq!(
+            press_delete(&mut p, t),
+            Some((PathBuf::from("/c"), PathBuf::from("ping.toml")))
+        );
+    }
+
+    #[test]
+    fn escape_cancels_the_delete_confirmation() {
+        let mut p = delete_pending();
+        assert!(!cancel_on_escape("down", &mut p));
+        assert!(p.is_some());
+        assert!(cancel_on_escape("escape", &mut p));
+        assert!(p.is_none());
+    }
+
+    #[test]
+    fn new_folder_target_is_the_selected_folder() {
+        let t = tree();
+        assert_eq!(
+            create_target(&t, Some(Path::new("users"))),
+            PathBuf::from("users")
+        );
+        assert_eq!(
+            create_target(&t, Some(Path::new("users/list.toml"))),
+            PathBuf::from("users")
+        );
+        assert_eq!(
+            create_target(&t, Some(Path::new("ping.toml"))),
+            PathBuf::new()
+        );
+        assert_eq!(create_target(&t, None), PathBuf::new());
     }
 
     #[test]

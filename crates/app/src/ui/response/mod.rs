@@ -16,11 +16,13 @@ use gpui_component::spinner::Spinner;
 use gpui_component::tab::{Tab, TabBar};
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{ActiveTheme as _, Sizable as _};
+use gpui_component::{Icon, IconName, IconNamed};
 use wisp_core::assert::Verdict;
 use wisp_core::{EngineError, ErrorKind};
 
 use crate::format::{format_duration, format_size, status_text};
 use crate::tab::{CheckOutcome, Phase, RequestTab, ResponseState, ResponseSubTab, TabEvent};
+use crate::ui::style::{RADIUS_PILL, SPACE_1, SPACE_2, icon_button};
 use crate::workspace::Workspace;
 
 use body::BodyPane;
@@ -97,6 +99,45 @@ fn timing_text(total: Option<String>, size: &str) -> String {
         Some(t) => format!("· {t} · {size}"),
         None => format!("· {size}"),
     }
+}
+
+/// The embedded download glyph; gpui-component's `IconName` has no such variant.
+struct DownloadIcon;
+
+impl IconNamed for DownloadIcon {
+    fn path(self) -> gpui::SharedString {
+        "icons/download.svg".into()
+    }
+}
+
+/// How the checks chip is coloured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChipTone {
+    /// Every check passed.
+    Pass,
+    /// At least one check failed.
+    Fail,
+    /// Some were skipped, none failed.
+    Neutral,
+}
+
+/// The header's checks chip: its text and tone, or `None` when no assertion ran.
+fn checks_chip(checks: &[CheckOutcome]) -> Option<(String, ChipTone)> {
+    let text = checks_summary(checks)?;
+    let tone = if checks
+        .iter()
+        .any(|c| matches!(c.result.verdict, Verdict::Fail { .. }))
+    {
+        ChipTone::Fail
+    } else if checks
+        .iter()
+        .all(|c| matches!(c.result.verdict, Verdict::Pass))
+    {
+        ChipTone::Pass
+    } else {
+        ChipTone::Neutral
+    };
+    Some((text, tone))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,22 +227,42 @@ impl ResponsePane {
                 let total = r.total.map(format_duration);
                 let size = format_size(r.size.unwrap_or(r.received));
                 let status_str = status_text(status, r.reason.as_deref());
-                let timing = timing_text(total, &size);
+                let timing = timing_text(total.clone(), &size);
                 let phases = phase_line(r.dns, r.connect, r.ttfb, r.total);
                 let full = done_tooltip(&status_str, &timing, phases);
+                let muted = theme.muted_foreground;
+                let chip = checks_chip(&r.assertions).map(|(text, tone)| {
+                    let tone_color = match tone {
+                        ChipTone::Pass => theme.success,
+                        ChipTone::Fail => theme.danger,
+                        ChipTone::Neutral => muted,
+                    };
+                    div()
+                        .flex_none()
+                        .px(SPACE_2)
+                        .py(SPACE_1 / 2.0)
+                        .rounded(RADIUS_PILL)
+                        .bg(tone_color.opacity(0.15))
+                        .text_color(tone_color)
+                        .child(text)
+                });
                 let line = row()
                     .id("status-line")
                     .min_w_0()
                     .overflow_hidden()
                     .child(
                         div()
-                            .min_w_0()
-                            .truncate()
+                            .flex_none()
+                            .px(SPACE_2)
+                            .py(SPACE_1 / 2.0)
+                            .rounded(RADIUS_PILL)
+                            .bg(color.opacity(0.15))
                             .text_color(color)
                             .child(status_str),
                     )
-                    .child(div().min_w_0().truncate().child(timing))
-                    .children(checks_summary(&r.assertions).map(|s| div().flex_none().child(s)))
+                    .children(total.map(|t| div().flex_none().text_color(muted).child(t)))
+                    .child(div().flex_none().text_color(muted).child(size))
+                    .children(chip)
                     .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx));
                 Some(line.into_any_element())
             }
@@ -251,7 +312,8 @@ impl Render for ResponsePane {
             (t.response_tab, t.response.clone())
         };
         let tab = self.tab.clone();
-        let strip = TabBar::new("response-tabs")
+        let tabs = TabBar::new("response-tabs")
+            .segmented()
             .selected_index(SUB_TABS.iter().position(|(s, _)| *s == active).unwrap_or(0))
             .on_click(move |ix, _, cx| {
                 let sub = SUB_TABS[*ix].0;
@@ -261,6 +323,25 @@ impl Render for ResponsePane {
                 });
             })
             .children(SUB_TABS.iter().map(|(_, label)| Tab::new().label(*label)));
+        let has_body = response.phase == Phase::Done;
+        let (copy_pane, save_pane) = (self.body.clone(), self.body.clone());
+        let strip = div()
+            .flex()
+            .items_center()
+            .gap(SPACE_2)
+            .px(SPACE_2)
+            .py(SPACE_1)
+            .child(tabs)
+            .child(div().flex_1())
+            .children(has_body.then(|| {
+                icon_button("copy-body", IconName::Copy, "Copy body", None)
+                    .on_click(move |_, _, cx| copy_pane.update(cx, |b, cx| b.copy_displayed(cx)))
+            }))
+            .children(has_body.then(|| {
+                icon_button("save-body", IconName::Inbox, "Save body to file", None)
+                    .icon(Icon::new(DownloadIcon))
+                    .on_click(move |_, _, cx| save_pane.update(cx, |b, cx| b.save(cx)))
+            }));
         let pane = match active {
             ResponseSubTab::Body => self.body.clone().into_any_element(),
             ResponseSubTab::Headers => self.headers.clone().into_any_element(),
@@ -443,6 +524,26 @@ mod tests {
         assert_eq!(checks_summary(&v).as_deref(), Some("3/4 checks"));
         let v = [outcome(Verdict::Pass), outcome(skip)];
         assert_eq!(checks_summary(&v).as_deref(), Some("1/2 checks"));
+    }
+
+    #[test]
+    fn checks_chip_text_and_tone() {
+        assert_eq!(checks_chip(&[]), None);
+        let fail = Verdict::Fail { actual: None };
+        let v = [outcome(Verdict::Pass), outcome(fail)];
+        assert_eq!(
+            checks_chip(&v),
+            Some(("1/2 checks".to_string(), ChipTone::Fail))
+        );
+        assert_eq!(
+            checks_chip(&[outcome(Verdict::Pass)]),
+            Some(("1/1 checks".to_string(), ChipTone::Pass))
+        );
+        let skip = Verdict::Skipped { reason: "x".into() };
+        assert_eq!(
+            checks_chip(&[outcome(Verdict::Pass), outcome(skip)]).map(|c| c.1),
+            Some(ChipTone::Neutral)
+        );
     }
 
     #[test]
