@@ -1246,3 +1246,97 @@ fn remove_from_env_refuses_while_a_request_edit_is_pending(cx: &mut TestAppConte
         );
     });
 }
+
+// ---- 215: lifetime ----
+
+/// f-j6sz: closing during a Save shows no prompt and closes when it finishes; closing again
+/// stays open.
+#[gpui::test]
+fn closing_while_saving_closes_after_the_save(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    let (v, cx) = &mut view(&fx, cx);
+    let dismissed = watch_dismiss(v, cx);
+    v.update_in(cx, |v, window, cx| {
+        v.hold(vec![edit("a", "1", false, Place::Collection)], cx);
+        v.save(cx);
+        v.close(window, cx);
+        assert!(!v.asking_to_close(), "no prompt over a running save");
+        assert_eq!(v.message(), Some("Closes when the save finishes"));
+    });
+    cx.run_until_parked();
+    assert!(dismissed.get());
+    assert!(read(&fx, "collection.toml").contains("a = \"1\""));
+    // A second close during the save stays open.
+    let fx = fixture(cx, "dev");
+    let (v, cx) = &mut view(&fx, cx);
+    let dismissed = watch_dismiss(v, cx);
+    v.update_in(cx, |v, window, cx| {
+        v.hold(vec![edit("a", "1", false, Place::Collection)], cx);
+        v.save(cx);
+        v.close(window, cx);
+        v.close(window, cx);
+    });
+    cx.run_until_parked();
+    assert!(!dismissed.get());
+}
+
+/// f-j6sz: Cancel after Save from the close prompt keeps the view open.
+#[gpui::test]
+fn cancel_after_save_from_prompt_keeps_the_view_open(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    let (v, cx) = &mut view(&fx, cx);
+    let dismissed = watch_dismiss(v, cx);
+    v.update_in(cx, |v, window, cx| {
+        v.hold(vec![edit("a", "1", false, Place::Collection)], cx);
+        v.close(window, cx);
+        v.answer_close(CloseAnswer::Save, window, cx);
+        assert!(v.saving);
+        v.answer_close(CloseAnswer::Cancel, window, cx);
+    });
+    cx.run_until_parked();
+    assert!(!dismissed.get());
+    v.read_with(cx, |v, _| assert!(v.pending().is_empty()));
+}
+
+/// f-j6sz: Discard waits while a Save runs.
+#[gpui::test]
+fn discard_waits_while_a_save_runs(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    let (v, cx) = &mut view(&fx, cx);
+    v.update(cx, |v, cx| {
+        v.hold(vec![edit("a", "1", false, Place::Collection)], cx);
+        v.save(cx);
+        v.discard(cx);
+        assert_eq!(v.pending().len(), 1);
+        assert_eq!(v.message(), Some("Wait for the save to finish"));
+    });
+    cx.run_until_parked();
+    v.read_with(cx, |v, _| assert!(v.pending().is_empty()));
+}
+
+/// f-23f8: the workspace's pending count follows apply, discard and save.
+#[gpui::test]
+fn pending_variables_count_follows_apply_discard_and_save(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    let (v, cx) = &mut view(&fx, cx);
+    let count = |cx: &mut VisualTestContext| fx.ws.read_with(cx, |w, _| w.pending_variables());
+    assert_eq!(count(cx), 0);
+    v.update_in(cx, |v, window, cx| {
+        v.open_editor(Some("spare".into()), window, cx);
+        v.editor.as_mut().unwrap().form.set_place(Place::Collection);
+        v.value_input
+            .update(cx, |i, cx| i.set_value("y", window, cx));
+        v.apply_editor(false, window, cx);
+        assert_eq!(v.pending().len(), 1);
+    });
+    assert_eq!(count(cx), 1);
+    v.update(cx, |v, cx| v.discard(cx));
+    assert_eq!(count(cx), 0);
+    v.update(cx, |v, cx| {
+        v.hold(vec![edit("a", "1", false, Place::Collection)], cx)
+    });
+    assert_eq!(count(cx), 1);
+    v.update(cx, |v, cx| v.save(cx));
+    cx.run_until_parked();
+    assert_eq!(count(cx), 0);
+}

@@ -94,6 +94,11 @@ enum QuitStep {
     Nothing,
 }
 
+/// True when quitting would drop something: a dirty tab or pending Variables edits.
+fn has_unsaved(dirty_tab: bool, pending_variables: usize) -> bool {
+    dirty_tab || pending_variables > 0
+}
+
 /// Decide a quit request from (any tab dirty, a prompt already up).
 fn quit_step(any_dirty: bool, prompt_active: bool) -> QuitStep {
     match (any_dirty, prompt_active) {
@@ -107,7 +112,8 @@ fn quit_step(any_dirty: bool, prompt_active: bool) -> QuitStep {
 /// Asks before discarding unsaved drafts.
 fn request_quit(ws: &Entity<Workspace>, window: &mut Window, cx: &mut gpui::App) {
     let active = window.has_active_prompt() || ws.read(cx).prompt_up;
-    match quit_step(ws.read(cx).any_dirty(cx), active) {
+    let unsaved = has_unsaved(ws.read(cx).any_dirty(cx), ws.read(cx).pending_variables());
+    match quit_step(unsaved, active) {
         QuitStep::Nothing => {}
         QuitStep::Quit => quit_app(cx),
         QuitStep::Prompt => {
@@ -247,6 +253,13 @@ mod tests {
     fn quit_step_no_dirty_quits() {
         assert_eq!(quit_step(false, false), QuitStep::Quit);
         assert_eq!(quit_step(false, true), QuitStep::Quit);
+    }
+
+    #[test]
+    fn quit_step_prompts_for_pending_variables() {
+        assert_eq!(quit_step(has_unsaved(false, 2), false), QuitStep::Prompt);
+        assert_eq!(quit_step(has_unsaved(false, 2), true), QuitStep::Nothing);
+        assert_eq!(quit_step(has_unsaved(false, 0), false), QuitStep::Quit);
     }
 
     #[test]

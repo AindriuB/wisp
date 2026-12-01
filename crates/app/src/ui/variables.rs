@@ -378,11 +378,12 @@ impl VariablesView {
 
     /// Make `edits` pending for what the view shows now, as Apply would.
     #[cfg(test)]
-    pub fn hold(&mut self, edits: Vec<Edit>, cx: &App) {
+    pub fn hold(&mut self, edits: Vec<Edit>, cx: &mut Context<Self>) {
         let now = self.current_target(&self.snapshot(cx));
         self.pending = edits;
         self.target = Some(now);
         self.target_tab = self.tab.clone();
+        self.sync_pending(cx);
     }
 
     #[cfg(test)]
@@ -393,6 +394,17 @@ impl VariablesView {
     /// Close the view: the close button, Escape and ⌘⇧V. With unsaved edits it asks first
     /// (Save / Discard / Cancel); asked again while asking, it cancels.
     pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving {
+            // No prompt over a running Save: close when it finishes, or ask again to stay.
+            if self.close_after_save.take().is_some() {
+                self.message = Some("Saving…".into());
+            } else {
+                self.close_after_save = Some(window.window_handle());
+                self.message = Some("Closes when the save finishes".into());
+            }
+            cx.notify();
+            return;
+        }
         if self.pending.is_empty() {
             self.dismiss(window, cx);
         } else if self.closing {
@@ -426,8 +438,13 @@ impl VariablesView {
     ) {
         self.closing = false;
         match answer {
-            CloseAnswer::Cancel => {}
+            CloseAnswer::Cancel => self.close_after_save = None,
             CloseAnswer::Discard => {
+                if self.saving {
+                    self.message = Some("Wait for the save to finish".into());
+                    cx.notify();
+                    return;
+                }
                 self.discard(cx);
                 self.dismiss(window, cx);
                 return;
@@ -687,6 +704,7 @@ impl VariablesView {
                     self.target_tab = None;
                 }
                 self.editor = None;
+                self.sync_pending(cx);
                 self.message = Some("Unchanged: the stored secret is kept".into());
                 self.clear_inputs(window, cx);
                 cx.notify();
@@ -713,6 +731,7 @@ impl VariablesView {
         }
         self.editor = None;
         self.message = None;
+        self.sync_pending(cx);
         self.clear_inputs(window, cx);
         cx.notify();
     }
@@ -751,11 +770,25 @@ impl VariablesView {
         }
     }
 
+    /// Tell the workspace how many edits are pending, so quitting can ask. Called after every
+    /// change to `pending`.
+    fn sync_pending(&self, cx: &mut Context<Self>) {
+        let n = self.pending.len();
+        self.workspace.update(cx, |w, _| w.set_pending_variables(n));
+    }
+
     pub fn discard(&mut self, cx: &mut Context<Self>) {
+        // Discarding under a running Save would drop edits it is still writing.
+        if self.saving {
+            self.message = Some("Wait for the save to finish".into());
+            cx.notify();
+            return;
+        }
         self.pending.clear();
         self.target = None;
         self.target_tab = None;
         self.message = None;
+        self.sync_pending(cx);
         cx.notify();
     }
 
@@ -887,6 +920,7 @@ impl VariablesView {
             None => "Saved; request variables are in the tab: save the request to keep them".into(),
             Some((name, e)) => format!("{name} was not saved: {e}"),
         });
+        self.sync_pending(cx);
         self.close_if_saved(cx);
         cx.notify();
     }
