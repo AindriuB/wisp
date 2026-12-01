@@ -13,6 +13,7 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::menu::AppMenuBar;
 use gpui_component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_component::tab::{Tab, TabBar};
+use gpui_component::tooltip::Tooltip;
 use gpui_component::{ActiveTheme as _, GlobalState, IconName, Sizable as _};
 use wisp_core::resolve::{VarListing, list_vars};
 
@@ -23,14 +24,14 @@ use crate::actions::{
     PrevTab, ReloadFromDisk, SaveAndClose, SaveRequest, SecretsFile, SecretsKeychain, SelectEnv1,
     SelectEnv2, SelectEnv3, SelectEnv4, SelectEnv5, SelectEnv6, SelectEnv7, SelectEnv8, SelectEnv9,
     SendRequest, ShareKeychainSecrets, ShowCookieJar, ShowExplain, ShowHistory, ShowVariables,
-    SwitchEnvironment, ThemeDark, ThemeLight, ThemeSystem, ToggleConfirmSend, ToggleHistoryBodies,
-    ToggleLayout, ToggleSidebar, ToggleSystemTrust, ToggleTheme,
+    SwitchCollection, SwitchEnvironment, ThemeDark, ThemeLight, ThemeSystem, ToggleConfirmSend,
+    ToggleHistoryBodies, ToggleLayout, ToggleSidebar, ToggleSystemTrust, ToggleTheme,
 };
 use crate::guard::{self, Answer, Next};
 use crate::menu::{self, MenuState};
 use crate::palette::PaletteMode;
 use crate::save_close::{self, ClosePrompt};
-use crate::settings::{SplitAxis, ThemeMode};
+use crate::settings::{RECENT_LIMIT, SplitAxis, ThemeMode};
 use crate::tab::ResponseSubTab;
 use crate::tab::{DiskState, RequestTab};
 use crate::theme;
@@ -42,7 +43,9 @@ use crate::ui::import::ImportView;
 use crate::ui::palette::PaletteView;
 use crate::ui::request::RequestPane;
 use crate::ui::response::ResponsePane;
+use crate::ui::shell::{self, StatusInfo};
 use crate::ui::sidebar::Sidebar;
+use crate::ui::style;
 use crate::ui::url_bar::UrlBarEvent;
 use crate::ui::url_bar::{UrlBar, active_guard_state};
 use crate::ui::variables::VariablesView;
@@ -141,7 +144,7 @@ pub(crate) fn missing_answer(pressed: Option<usize>) -> MissingAnswer {
 }
 
 pub struct WorkspaceView {
-    workspace: Entity<Workspace>,
+    pub(crate) workspace: Entity<Workspace>,
     sidebar: Entity<Sidebar>,
     views: HashMap<EntityId, TabViews>,
     palette: Option<(Entity<PaletteView>, Subscription)>,
@@ -822,6 +825,29 @@ impl WorkspaceView {
         .detach();
     }
 
+    /// Open recent collection `ix`; a folder that is gone says so.
+    fn open_recent(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(path) = self
+            .workspace
+            .read(cx)
+            .settings
+            .recent_collections
+            .get(ix)
+            .cloned()
+        else {
+            return;
+        };
+        if !path.is_dir() {
+            self.notice("Not found", cx);
+            return;
+        }
+        self.workspace.update(cx, |w, cx| {
+            if let Err(e) = w.open_collection(&path, cx) {
+                cx.emit(WorkspaceEvent::Notice(format!("Cannot open: {e:#}").into()));
+            }
+        });
+    }
+
     fn on_new_collection(&mut self, _: &NewCollection, _: &mut Window, cx: &mut Context<Self>) {
         let ws = self.workspace.clone();
         cx.spawn(async move |_, cx| {
@@ -1088,6 +1114,13 @@ impl WorkspaceView {
             }),
             system_trust: w.settings.system_trust,
             history_bodies: w.settings.history_bodies,
+            recent: w
+                .settings
+                .recent_collections
+                .iter()
+                .take(RECENT_LIMIT)
+                .cloned()
+                .collect(),
         }
     }
 
@@ -1216,12 +1249,20 @@ impl Render for WorkspaceView {
             (w.tabs().to_vec(), w.active_tab_ix(), w.settings.split)
         };
 
+        let (has_collection, recent) = {
+            let w = self.workspace.read(cx);
+            (
+                w.active_collection().is_some(),
+                w.settings.recent_collections.clone(),
+            )
+        };
+        let empty_state = shell::show_empty_state(has_collection, !tabs.is_empty());
         let titles: Vec<Tab> = tabs
             .iter()
             .enumerate()
             .map(|(ix, t)| {
                 let t = t.read(cx);
-                let dirty = if t.is_dirty() { "● " } else { "" };
+                let dirty = t.is_dirty();
                 let ws = self.workspace.clone();
                 let tab_entity = tabs[ix].clone();
                 // Stop mouse-down so pressing × does not activate the tab first.
@@ -1239,9 +1280,32 @@ impl Render for WorkspaceView {
                                 request_close_tab(&ws, &tab_entity, window, cx);
                             }),
                     );
-                Tab::new()
-                    .label(format!("{dirty}{}", t.title()))
-                    .suffix(close)
+                let group = SharedString::from(format!("tab-{ix}"));
+                let suffix = if shell::show_unsaved_dot(dirty, false) {
+                    // The dot stands in for the close button until the pointer is on it.
+                    let dot = div()
+                        .id(("tab-dot", ix))
+                        .w(style::SPACE_5)
+                        .flex()
+                        .justify_center()
+                        .group_hover(group.clone(), |s| s.hidden())
+                        .tooltip(|window, cx| Tooltip::new("Unsaved changes").build(window, cx))
+                        .child(
+                            div()
+                                .size(style::SPACE_2)
+                                .rounded(style::RADIUS_PILL)
+                                .bg(style::unsaved_dot_color(cx)),
+                        );
+                    div()
+                        .group(group.clone())
+                        .flex()
+                        .items_center()
+                        .child(dot)
+                        .child(div().hidden().group_hover(group, |s| s.flex()).child(close))
+                } else {
+                    div().child(close)
+                };
+                Tab::new().label(t.title()).suffix(suffix)
             })
             .collect();
         let ws = self.workspace.clone();
@@ -1287,6 +1351,9 @@ impl Render for WorkspaceView {
                         .child(pane().child(response)),
                 )
             }
+            None if empty_state => {
+                shell::empty_state(shell::recent_entries(&recent, |p| p.is_dir()), cx)
+            }
             None => div()
                 .flex_1()
                 .flex()
@@ -1309,7 +1376,7 @@ impl Render for WorkspaceView {
             .child(content);
 
         let mut layout = h_resizable("root");
-        if self.sidebar_shown {
+        if self.sidebar_shown && !empty_state {
             layout = layout.child(
                 resizable_panel()
                     .size(px(240.))
@@ -1318,10 +1385,34 @@ impl Render for WorkspaceView {
             );
         }
         let layout = layout.child(resizable_panel().child(main));
+        let info = {
+            let w = self.workspace.read(cx);
+            let c = w.active_collection();
+            StatusInfo {
+                env: c.and_then(|c| c.active_env.as_ref().map(|e| e.name.clone())),
+                system_trust: w.settings.system_trust,
+                ca: w.settings.ca_bundle.clone(),
+                history_off: c.is_none_or(|c| c.history_is_off()),
+                history_bodies: w.settings.history_bodies,
+                saved: shell::saved_at(
+                    w.active_tab()
+                        .and_then(|t| t.read(cx).path.clone())
+                        .as_deref(),
+                ),
+            }
+        };
+        let collection_name = self
+            .workspace
+            .read(cx)
+            .active_collection()
+            .map(|c| shell::recent_label(&c.tree.root));
+        let menu_state = self.menu_state(cx);
         let menu_bar = self
             .menu_bar
             .clone()
-            .map(|bar| div().w_full().h(px(28.)).flex_none().child(bar));
+            .map(|bar| div().flex_none().child(bar).into_any_element());
+        let top_bar = shell::top_bar(menu_bar, collection_name, info.env.clone(), &menu_state, cx);
+        let status_bar = shell::status_bar(&info, cx);
 
         let overlay = self.palette.as_ref().map(|(p, _)| {
             div()
@@ -1480,6 +1571,19 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|this, _: &ClearCaFile, _, cx| {
                 this.workspace.update(cx, |w, cx| w.clear_ca_file(cx));
             }))
+            .on_action(cx.listener(|this, _: &SwitchCollection, window, cx| {
+                this.open_palette(PaletteMode::Collections, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &shell::OpenRecent1, _, cx| this.open_recent(0, cx)))
+            .on_action(cx.listener(|this, _: &shell::OpenRecent2, _, cx| this.open_recent(1, cx)))
+            .on_action(cx.listener(|this, _: &shell::OpenRecent3, _, cx| this.open_recent(2, cx)))
+            .on_action(cx.listener(|this, _: &shell::OpenRecent4, _, cx| this.open_recent(3, cx)))
+            .on_action(cx.listener(|this, _: &shell::OpenRecent5, _, cx| this.open_recent(4, cx)))
+            .on_action(cx.listener(|this, _: &shell::OpenRecent6, _, cx| this.open_recent(5, cx)))
+            .on_action(cx.listener(|this, _: &shell::OpenRecent7, _, cx| this.open_recent(6, cx)))
+            .on_action(cx.listener(|this, _: &shell::OpenRecent8, _, cx| this.open_recent(7, cx)))
+            .on_action(cx.listener(|this, _: &shell::OpenRecent9, _, cx| this.open_recent(8, cx)))
+            .on_action(cx.listener(|this, _: &shell::OpenRecent10, _, cx| this.open_recent(9, cx)))
             .on_action(cx.listener(|this, _: &SwitchEnvironment, window, cx| {
                 this.open_palette(PaletteMode::Environments, window, cx);
             }))
@@ -1555,8 +1659,9 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|this, _: &SelectEnv7, _, cx| this.select_env_at(6, cx)))
             .on_action(cx.listener(|this, _: &SelectEnv8, _, cx| this.select_env_at(7, cx)))
             .on_action(cx.listener(|this, _: &SelectEnv9, _, cx| this.select_env_at(8, cx)))
-            .children(menu_bar)
+            .child(top_bar)
             .child(div().flex_1().min_h_0().child(layout))
+            .child(status_bar)
             .children(self.notice.clone().map(|n| {
                 div()
                     .id("notice")

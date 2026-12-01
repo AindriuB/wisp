@@ -61,6 +61,8 @@ pub struct Settings {
     pub system_trust: bool,
     /// An extra PEM CA file (absolute path).
     pub ca_bundle: Option<PathBuf>,
+    /// Recently opened collections, most recent first.
+    pub recent_collections: Vec<PathBuf>,
 }
 
 impl Default for Settings {
@@ -76,8 +78,19 @@ impl Default for Settings {
             confirm_send: BTreeSet::new(),
             system_trust: true,
             ca_bundle: None,
+            recent_collections: Vec::new(),
         }
     }
+}
+
+/// How many recent collections are kept.
+pub const RECENT_LIMIT: usize = 10;
+
+/// Move `path` to the front of `recent`, dropping any earlier copy and capping the list.
+pub fn push_recent(recent: &mut Vec<PathBuf>, path: &Path) {
+    recent.retain(|p| p != path);
+    recent.insert(0, path.to_path_buf());
+    recent.truncate(RECENT_LIMIT);
 }
 
 /// Where the settings file lives: in an absolute data-dir override, else beside the executable
@@ -187,6 +200,24 @@ pub fn load(path: &Path) -> (Settings, Option<String>) {
         }) {
             Some(Some(v)) => settings.open_collections = v,
             _ => bad.push("open_collections"),
+        }
+    }
+    if let Some(item) = doc.get("recent_collections") {
+        match item.as_array().map(|a| {
+            a.iter()
+                .map(|v| v.as_str().map(PathBuf::from))
+                .collect::<Option<Vec<_>>>()
+        }) {
+            Some(Some(v)) => {
+                for p in v {
+                    if !settings.recent_collections.contains(&p)
+                        && settings.recent_collections.len() < RECENT_LIMIT
+                    {
+                        settings.recent_collections.push(p);
+                    }
+                }
+            }
+            _ => bad.push("recent_collections"),
         }
     }
     if let Some(item) = doc.get("confirm_send") {
@@ -336,6 +367,34 @@ pub fn save(path: &Path, settings: &Settings) -> anyhow::Result<()> {
     );
     if paths.is_empty() && doc.get("open_collections").is_some() {
         doc.remove("open_collections");
+    }
+    let recent: Vec<String> = settings
+        .recent_collections
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    if recent.is_empty() {
+        doc.remove("recent_collections");
+    } else {
+        set_if_differs(
+            &mut doc,
+            "recent_collections",
+            value(
+                recent
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<toml_edit::Array>(),
+            ),
+            false,
+            |i| {
+                i.as_array().is_some_and(|a| {
+                    a.len() == recent.len()
+                        && a.iter()
+                            .zip(&recent)
+                            .all(|(v, r)| v.as_str() == Some(r.as_str()))
+                })
+            },
+        );
     }
     let guards: Vec<String> = settings.confirm_send.iter().map(GuardKey::encode).collect();
     if guards.is_empty() {
@@ -703,6 +762,7 @@ mod tests {
             confirm_send: Default::default(),
             system_trust: true,
             ca_bundle: None,
+            recent_collections: Vec::new(),
         };
         save(&p, &s).unwrap();
         let after = std::fs::read_to_string(&p).unwrap();
@@ -893,6 +953,41 @@ mod tests {
         let text = std::fs::read_to_string(&f).unwrap();
         assert!(!text.contains("open_collections") && !text.contains("active_collection"));
         assert!(text.contains("extra = 1"));
+    }
+
+    #[test]
+    fn recent_collections_absent_loads_empty_and_roundtrips() {
+        let d = dir("recent");
+        let f = d.join("settings.toml");
+        std::fs::write(&f, "# mine\ntheme = \"dark\" # keep\n").unwrap();
+        let (mut s, w) = load(&f);
+        assert_eq!((w, s.recent_collections.is_empty()), (None, true));
+        s.recent_collections = vec!["/a".into(), "/b".into()];
+        save(&f, &s).unwrap();
+        let text = std::fs::read_to_string(&f).unwrap();
+        assert!(text.contains("# mine") && text.contains("# keep"));
+        assert_eq!(load(&f).0.recent_collections, s.recent_collections);
+        s.recent_collections.clear();
+        save(&f, &s).unwrap();
+        assert!(
+            !std::fs::read_to_string(&f)
+                .unwrap()
+                .contains("recent_collections")
+        );
+    }
+
+    #[test]
+    fn push_recent_fronts_dedupes_and_caps() {
+        let mut r: Vec<PathBuf> = Vec::new();
+        for i in 0..12 {
+            push_recent(&mut r, Path::new(&format!("/c{i}")));
+        }
+        assert_eq!(r.len(), RECENT_LIMIT);
+        assert_eq!(r[0], PathBuf::from("/c11"));
+        push_recent(&mut r, Path::new("/c5"));
+        assert_eq!(r[0], PathBuf::from("/c5"));
+        assert_eq!(r.iter().filter(|p| *p == Path::new("/c5")).count(), 1);
+        assert_eq!(r.len(), RECENT_LIMIT);
     }
 
     #[test]

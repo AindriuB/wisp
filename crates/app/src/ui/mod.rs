@@ -13,6 +13,7 @@ pub mod palette;
 pub mod request;
 pub mod response;
 pub mod root;
+pub mod shell;
 pub mod sidebar;
 pub mod style;
 pub mod url_bar;

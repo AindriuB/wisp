@@ -69,6 +69,8 @@ pub enum Entry {
     },
     /// The environments, the first nine with their shortcuts.
     Environments,
+    /// The recent collections, as the empty state lists them.
+    Recent,
     /// The macOS Services menu.
     #[cfg(target_os = "macos")]
     Services,
@@ -94,6 +96,8 @@ pub struct MenuState {
     pub secrets: Option<StoreKind>,
     pub system_trust: bool,
     pub history_bodies: bool,
+    /// Recent collections, most recent first.
+    pub recent: Vec<std::path::PathBuf>,
 }
 
 impl Default for MenuState {
@@ -109,6 +113,7 @@ impl Default for MenuState {
             secrets: None,
             system_trust: true,
             history_bodies: true,
+            recent: Vec::new(),
         }
     }
 }
@@ -154,6 +159,7 @@ pub fn model() -> Vec<MenuDef> {
         item("New folder…", C::NewFolder, Collection),
         item("New collection…", C::NewCollection, Always),
         item("Open collection…", C::OpenCollection, Always),
+        sub("Recent", vec![Entry::Recent]),
         item("Switch collection…", C::SwitchCollection, Always),
         Entry::Separator,
         item("Import…", C::Import, Always),
@@ -327,7 +333,7 @@ pub fn commands(menus: &[MenuDef]) -> Vec<CommandId> {
     out
 }
 
-fn is_enabled(rule: Enabled, state: &MenuState) -> bool {
+pub(crate) fn is_enabled(rule: Enabled, state: &MenuState) -> bool {
     match rule {
         Enabled::Always => true,
         Enabled::Tab => state.has_tab,
@@ -336,7 +342,7 @@ fn is_enabled(rule: Enabled, state: &MenuState) -> bool {
     }
 }
 
-fn is_checked(check: Check, state: &MenuState) -> bool {
+pub(crate) fn is_checked(check: Check, state: &MenuState) -> bool {
     match check {
         Check::Sidebar => state.sidebar,
         Check::Theme(m) => state.theme == m,
@@ -390,6 +396,7 @@ fn build_entries(entries: &[Entry], state: &MenuState) -> Vec<MenuItem> {
                 Menu::new(*label).items(build_entries(entries, state)),
             )),
             Entry::Environments => out.extend(environment_items(state)),
+            Entry::Recent => out.extend(recent_items(state)),
             #[cfg(target_os = "macos")]
             Entry::Services => out.push(MenuItem::os_submenu(
                 "Services",
@@ -420,6 +427,30 @@ fn environment_items(state: &MenuState) -> Vec<MenuItem> {
                 action,
                 os_action: None,
                 checked: state.active_env.as_deref() == Some(name.as_str()),
+                disabled: false,
+            })
+        })
+        .collect()
+}
+
+/// One item per recent collection, or a disabled hint when there is none.
+fn recent_items(state: &MenuState) -> Vec<MenuItem> {
+    if state.recent.is_empty() {
+        return vec![
+            MenuItem::action("No recent collections", actions::OpenCollection).disabled(true),
+        ];
+    }
+    state
+        .recent
+        .iter()
+        .enumerate()
+        .filter_map(|(ix, p)| {
+            let action = crate::ui::shell::open_recent_action(ix)?;
+            Some(MenuItem::Action {
+                name: crate::ui::shell::recent_label(p).into(),
+                action,
+                os_action: None,
+                checked: false,
                 disabled: false,
             })
         })
@@ -488,6 +519,7 @@ mod tests {
             has_collection: true,
             has_tab: true,
             can_share: true,
+            recent: vec!["/a".into(), "/b".into()],
             ..MenuState::default()
         };
         let mut names = Vec::new();
@@ -510,6 +542,11 @@ mod tests {
             actions::HideOthers.name(),
             actions::ShowAll.name(),
         ]);
+        exempt.extend(
+            (0..crate::settings::RECENT_LIMIT)
+                .filter_map(crate::ui::shell::open_recent_action)
+                .map(|a| a.name()),
+        );
         exempt.extend(
             (0..9)
                 .filter_map(actions::select_env_action)
@@ -606,7 +643,6 @@ mod tests {
     #[test]
     fn items_outside_this_release_are_absent() {
         for (menu, label) in [
-            ("File", "Recent"),
             ("Request", "Duplicate"),
             ("Edit", "Find in response"),
             ("Request", "Compare with previous"),
