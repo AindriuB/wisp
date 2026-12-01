@@ -536,7 +536,12 @@ impl Sidebar {
     }
 
     /// Header buttons: create in the selected folder, or at the root.
-    fn begin_create(&mut self, folder: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn begin_create(
+        &mut self,
+        folder: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let dir = self
             .workspace
             .read(cx)
@@ -808,6 +813,17 @@ impl Sidebar {
                 .into_any_element()
             }
         }
+    }
+
+    /// Delete command: the in-place confirmation for the request at `path` (collection-relative).
+    pub fn confirm_delete_request(
+        &mut self,
+        path: &Path,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.confirm_delete(path, name, None, window, cx);
     }
 
     /// Shows the in-place delete confirmation for `path`.

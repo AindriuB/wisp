@@ -12,11 +12,13 @@ use gpui_component::kbd::Kbd;
 use gpui_component::{ActiveTheme as _, Disableable as _, IndexPath, h_flex};
 
 use crate::actions::{
-    CancelRequest, ChooseCaFile, ClearCaFile, ClearHistory, CloseCollection, CloseTab,
-    NewCollection, NewEnvironment, NewRequest, OpenCollection, OpenImport, OpenPalette,
-    ReloadFromDisk, SaveRequest, SendRequest, ShareKeychainSecrets, ShowCookieJar, ShowHistory,
-    ShowVariables, SwitchCollection, SwitchEnvironment, ToggleConfirmSend, ToggleHistoryBodies,
-    ToggleLayout, ToggleSystemTrust, ToggleTheme,
+    CancelRequest, ChooseCaFile, ClearCaFile, ClearHistory, CloseCollection, CloseTab, CopyAsCurl,
+    CopyAsCurlSecrets, CopyResolvedUrl, DeleteRequest, FormatBody, NewCollection, NewEnvironment,
+    NewFolder, NewRequest, OpenCollection, OpenImport, OpenPalette, ReloadFromDisk, SaveAndClose,
+    SaveRequest, SecretsFile, SecretsKeychain, SendRequest, ShareKeychainSecrets, ShowCookieJar,
+    ShowExplain, ShowHistory, ShowVariables, SwitchCollection, SwitchEnvironment, ThemeDark,
+    ThemeLight, ThemeSystem, ToggleConfirmSend, ToggleHistoryBodies, ToggleLayout, ToggleSidebar,
+    ToggleSystemTrust, ToggleTheme,
 };
 use crate::palette::{self, CommandId, Match, PaletteItem, PaletteKind, PaletteMode};
 use crate::workspace::{Workspace, WorkspaceEvent};
@@ -25,7 +27,7 @@ const LIMIT: usize = 50;
 
 /// The action each command dispatches. Exhaustive: a new `CommandId` fails to
 /// compile until it is mapped.
-fn action_for(id: CommandId) -> Box<dyn Action> {
+pub(crate) fn action_for(id: CommandId) -> Box<dyn Action> {
     match id {
         CommandId::Send => Box::new(SendRequest),
         CommandId::Save => Box::new(SaveRequest),
@@ -51,6 +53,20 @@ fn action_for(id: CommandId) -> Box<dyn Action> {
         CommandId::ToggleConfirmSend => Box::new(ToggleConfirmSend),
         CommandId::Variables => Box::new(ShowVariables),
         CommandId::ShareSecrets => Box::new(ShareKeychainSecrets),
+        CommandId::NewFolder => Box::new(NewFolder),
+        CommandId::FormatBody => Box::new(FormatBody),
+        CommandId::Explain => Box::new(ShowExplain),
+        CommandId::CopyResolvedUrl => Box::new(CopyResolvedUrl),
+        CommandId::CopyAsCurl => Box::new(CopyAsCurl),
+        CommandId::CopyAsCurlSecrets => Box::new(CopyAsCurlSecrets),
+        CommandId::DeleteRequest => Box::new(DeleteRequest),
+        CommandId::SaveAndClose => Box::new(SaveAndClose),
+        CommandId::ToggleSidebar => Box::new(ToggleSidebar),
+        CommandId::ThemeSystem => Box::new(ThemeSystem),
+        CommandId::ThemeLight => Box::new(ThemeLight),
+        CommandId::ThemeDark => Box::new(ThemeDark),
+        CommandId::SecretsKeychain => Box::new(SecretsKeychain),
+        CommandId::SecretsFile => Box::new(SecretsFile),
     }
 }
 

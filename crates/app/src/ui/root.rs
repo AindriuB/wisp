@@ -4,26 +4,34 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use gpui::{
-    AppContext as _, Context, DismissEvent, Entity, EntityId, FocusHandle, InteractiveElement as _,
-    IntoElement, MouseButton, ParentElement, PathPromptOptions, PromptLevel, Render, SharedString,
-    StatefulInteractiveElement as _, Styled, Subscription, Window, div, px,
+    AppContext as _, ClipboardItem, Context, DismissEvent, Entity, EntityId, FocusHandle,
+    InteractiveElement as _, IntoElement, MouseButton, ParentElement, PathPromptOptions,
+    PromptLevel, Render, SharedString, StatefulInteractiveElement as _, Styled, Subscription,
+    Window, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::menu::AppMenuBar;
 use gpui_component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_component::tab::{Tab, TabBar};
-use gpui_component::{ActiveTheme as _, IconName, Sizable as _};
+use gpui_component::{ActiveTheme as _, GlobalState, IconName, Sizable as _};
+use wisp_core::resolve::{VarListing, list_vars};
 
 use crate::actions::{
-    CancelRequest, ChooseCaFile, ClearCaFile, ClearHistory, CloseCollection, CloseTab, KeepMine,
-    NewCollection, NewEnvironment, NewRequest, NextTab, OpenCollection, OpenImport, OpenPalette,
-    PrevTab, ReloadFromDisk, SaveRequest, SendRequest, ShareKeychainSecrets, ShowCookieJar,
-    ShowHistory, ShowVariables, SwitchEnvironment, ToggleConfirmSend, ToggleHistoryBodies,
-    ToggleLayout, ToggleSystemTrust, ToggleTheme,
+    CancelRequest, ChooseCaFile, ClearCaFile, ClearHistory, CloseCollection, CloseTab, CopyAsCurl,
+    CopyAsCurlSecrets, CopyResolvedUrl, DeleteRequest, FormatBody, KeepMine, NewCollection,
+    NewEnvironment, NewFolder, NewRequest, NextTab, OpenCollection, OpenImport, OpenPalette,
+    PrevTab, ReloadFromDisk, SaveAndClose, SaveRequest, SecretsFile, SecretsKeychain, SelectEnv1,
+    SelectEnv2, SelectEnv3, SelectEnv4, SelectEnv5, SelectEnv6, SelectEnv7, SelectEnv8, SelectEnv9,
+    SendRequest, ShareKeychainSecrets, ShowCookieJar, ShowExplain, ShowHistory, ShowVariables,
+    SwitchEnvironment, ThemeDark, ThemeLight, ThemeSystem, ToggleConfirmSend, ToggleHistoryBodies,
+    ToggleLayout, ToggleSidebar, ToggleSystemTrust, ToggleTheme,
 };
 use crate::guard::{self, Answer, Next};
+use crate::menu::{self, MenuState};
 use crate::palette::PaletteMode;
 use crate::save_close::{self, ClosePrompt};
 use crate::settings::{SplitAxis, ThemeMode};
+use crate::tab::ResponseSubTab;
 use crate::tab::{DiskState, RequestTab};
 use crate::theme;
 use crate::ui::collections::CloseRequested;
@@ -35,10 +43,13 @@ use crate::ui::palette::PaletteView;
 use crate::ui::request::RequestPane;
 use crate::ui::response::ResponsePane;
 use crate::ui::sidebar::Sidebar;
+use crate::ui::url_bar::UrlBarEvent;
 use crate::ui::url_bar::{UrlBar, active_guard_state};
 use crate::ui::variables::VariablesView;
+use crate::ui::variables::model::Store;
 use crate::vault::{BannerAction, EnvAction, PromptSpec};
 use crate::workspace::{CloseStep, Workspace, WorkspaceEvent, close_step, confirmed_open};
+use wisp_storage::vault::StoreKind;
 
 /// Close `tab`, asking first when it holds unsaved changes. After the answer
 /// the tab is looked up by entity: its index may have moved or it may be gone.
@@ -96,6 +107,39 @@ struct TabViews {
     request: Entity<RequestPane>,
     response: Entity<ResponsePane>,
     _sub: Subscription,
+    _url_sub: Subscription,
+}
+
+/// The names the request uses that no layer sets, in listing order. Dynamic names (`$uuid`) are
+/// never listed, so they never count.
+pub(crate) fn missing_values(listing: &VarListing) -> Vec<String> {
+    listing
+        .rows
+        .iter()
+        .filter(|r| !r.used_at.is_empty() && r.winner.is_none())
+        .map(|r| r.name.clone())
+        .collect()
+}
+
+/// The prompt text for a send with missing values.
+pub(crate) fn send_ask_text(missing: &[String]) -> String {
+    format!("No value for: {}. Send anyway?", missing.join(", "))
+}
+
+/// What the three buttons of the missing-values prompt do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MissingAnswer {
+    Send,
+    Cancel,
+    OpenVariables,
+}
+
+pub(crate) fn missing_answer(pressed: Option<usize>) -> MissingAnswer {
+    match pressed {
+        Some(0) => MissingAnswer::Send,
+        Some(2) => MissingAnswer::OpenVariables,
+        _ => MissingAnswer::Cancel,
+    }
 }
 
 pub struct WorkspaceView {
@@ -110,6 +154,11 @@ pub struct WorkspaceView {
     /// The Variables view; while open it fills the main area in place of the request and response.
     variables: Option<(Entity<VariablesView>, Subscription)>,
     notice: Option<SharedString>,
+    sidebar_shown: bool,
+    /// The in-window menu bar on Windows and Linux; macOS uses the native one.
+    menu_bar: Option<Entity<AppMenuBar>>,
+    /// What the installed menus were built from.
+    menu_state: Option<MenuState>,
     /// Collection roots and environments already offered the `suggest_confirm` hint this run.
     hint_shown: HashSet<(PathBuf, String)>,
     focus: FocusHandle,
@@ -195,6 +244,9 @@ impl WorkspaceView {
             cookies: None,
             variables: None,
             notice: None,
+            sidebar_shown: true,
+            menu_bar: (!cfg!(target_os = "macos")).then(|| AppMenuBar::new(cx)),
+            menu_state: None,
             hint_shown: HashSet::new(),
             focus,
             _workspace_sub,
@@ -485,6 +537,47 @@ impl WorkspaceView {
         let Some((tab, target, guarded)) = active_guard_state(self.workspace.read(cx)) else {
             return;
         };
+        let missing = {
+            let ws = self.workspace.read(cx);
+            let draft = tab.read(cx).draft.clone();
+            missing_values(&list_vars(&draft, &ws.send_scope(&tab, cx)))
+        };
+        if missing.is_empty() {
+            self.send_guarded(tab, target, guarded, window, cx);
+            return;
+        }
+        let first = missing.first().cloned();
+        self.ask(
+            ("Send with missing values?", &send_ask_text(&missing)),
+            &["Send", "Cancel", "Open Variables"],
+            true,
+            window,
+            cx,
+            move |this, pressed, window, cx| match missing_answer(pressed) {
+                MissingAnswer::Cancel => {}
+                MissingAnswer::OpenVariables => this.open_variables(first, window, cx),
+                MissingAnswer::Send => {
+                    // The guard decides on the tab that is active now.
+                    let now = active_guard_state(this.workspace.read(cx));
+                    if let Some((active, target, guarded)) = now
+                        && active == tab
+                    {
+                        this.send_guarded(active, target, guarded, window, cx);
+                    }
+                }
+            },
+        );
+    }
+
+    /// The existing guard confirmation, then the send.
+    fn send_guarded(
+        &mut self,
+        tab: Entity<RequestTab>,
+        target: guard::Target,
+        guarded: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if guarded {
             self.confirm_send(tab, target, window, cx);
         } else {
@@ -859,6 +952,167 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    fn set_theme(&mut self, mode: ThemeMode, window: &mut Window, cx: &mut Context<Self>) {
+        self.workspace.update(cx, |w, cx| {
+            w.update_settings(|s| s.theme = mode, cx);
+        });
+        theme::apply(mode, Some(window), cx);
+        cx.notify();
+    }
+
+    fn notice(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        let text = text.into();
+        self.workspace
+            .update(cx, |_, cx| cx.emit(WorkspaceEvent::Notice(text)));
+    }
+
+    /// Copy the active request as curl; `reveal` copies the secret values too.
+    fn copy_curl(&mut self, reveal: bool, cx: &mut Context<Self>) {
+        let Some(tab) = self.workspace.read(cx).active_tab() else {
+            return;
+        };
+        let made = self.workspace.read(cx).curl_text(&tab, reveal, cx);
+        match made {
+            Ok(text) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                let note = if reveal {
+                    "Copied curl with secret values"
+                } else {
+                    "Copied curl (secrets masked)"
+                };
+                self.notice(note, cx);
+            }
+            Err(e) => {
+                let text = format!("Cannot copy: {}", crate::workspace::describe_problems(&e));
+                self.notice(text, cx);
+            }
+        }
+    }
+
+    fn on_copy_curl_secrets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace.read(cx).active_tab().is_none() {
+            return;
+        }
+        self.ask(
+            (
+                "Copy with secrets?",
+                "This copies secret values to the clipboard",
+            ),
+            &["Copy", "Cancel"],
+            true,
+            window,
+            cx,
+            |this, pressed, _, cx| {
+                if pressed == Some(0) {
+                    this.copy_curl(true, cx);
+                }
+            },
+        );
+    }
+
+    fn on_delete_request(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.workspace.read(cx).active_tab() else {
+            return;
+        };
+        let (path, title) = {
+            let t = tab.read(cx);
+            (t.path.clone(), t.title().to_string())
+        };
+        let Some(path) = path else {
+            self.notice("Only a saved request can be deleted", cx);
+            return;
+        };
+        // The confirmation lives in the sidebar, so it must be showing.
+        self.sidebar_shown = true;
+        self.sidebar.update(cx, |s, cx| {
+            s.confirm_delete_request(&path, &title, window, cx)
+        });
+        cx.notify();
+    }
+
+    /// Save, then close the tab only when the save worked.
+    fn on_save_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.workspace.read(cx).active_tab() else {
+            return;
+        };
+        let saved = self.workspace.update(cx, |w, cx| w.save(&tab, cx));
+        match saved {
+            Ok(()) => self
+                .workspace
+                .update(cx, |w, cx| w.close_tab_entity(&tab, cx)),
+            Err(e) => self.notice(format!("Save failed: {e:#}"), cx),
+        }
+        let _ = window;
+    }
+
+    fn select_env_at(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let name = self
+            .workspace
+            .read(cx)
+            .active_collection()
+            .and_then(|c| c.environments.get(ix).cloned());
+        let Some(name) = name else { return };
+        let r = self
+            .workspace
+            .update(cx, |w, cx| w.set_environment(Some(&name), cx));
+        if let Err(e) = r {
+            self.notice(format!("Cannot switch environment: {e}"), cx);
+        }
+    }
+
+    fn move_secrets(&mut self, to_keychain: bool, cx: &mut Context<Self>) {
+        let action = if to_keychain {
+            EnvAction::MoveToKeychain
+        } else {
+            EnvAction::MoveToFile { allow_drop: false }
+        };
+        self.workspace
+            .update(cx, |w, cx| w.request_env_action(action, cx));
+    }
+
+    /// What the menus show now.
+    fn menu_state(&self, cx: &Context<Self>) -> MenuState {
+        let w = self.workspace.read(cx);
+        let c = w.active_collection();
+        MenuState {
+            has_tab: w.active_tab().is_some(),
+            has_collection: c.is_some(),
+            can_share: w.can_share_secrets(),
+            environments: c.map(|c| c.environments.clone()).unwrap_or_default(),
+            active_env: c.and_then(|c| c.active_env.as_ref().map(|e| e.name.clone())),
+            theme: w.settings.theme,
+            sidebar: self.sidebar_shown,
+            secrets: c.and_then(|c| match Store::of(c.env_status.as_ref()) {
+                Store::File => Some(StoreKind::File),
+                Store::Keychain | Store::Mixed => Some(StoreKind::Keychain),
+                Store::Unbound | Store::Other => None,
+            }),
+            system_trust: w.settings.system_trust,
+            history_bodies: w.settings.history_bodies,
+        }
+    }
+
+    /// Install the menus for the current state, once per change: the native menu bar
+    /// and the model the in-window bar reads.
+    fn sync_menus(&mut self, cx: &mut Context<Self>) {
+        let state = self.menu_state(cx);
+        if self.menu_state.as_ref() == Some(&state) {
+            return;
+        }
+        cx.set_menus(menu::build(&state));
+        GlobalState::global_mut(cx)
+            .set_app_menus(menu::build(&state).into_iter().map(|m| m.owned()).collect());
+        if let Some(bar) = &self.menu_bar {
+            bar.update(cx, |b, cx| b.reload(cx));
+        }
+        self.menu_state = Some(state);
+    }
+
+    fn active_views(&self, cx: &Context<Self>) -> Option<&TabViews> {
+        let tab = self.workspace.read(cx).active_tab()?;
+        self.views.get(&tab.entity_id())
+    }
+
     fn on_toggle_layout(&mut self, _: &ToggleLayout, _: &mut Window, cx: &mut Context<Self>) {
         self.workspace.update(cx, |w, cx| {
             w.update_settings(
@@ -884,8 +1138,15 @@ impl WorkspaceView {
                 continue;
             }
             let w = self.workspace.clone();
+            let url_bar = cx.new(|cx| UrlBar::new(w.clone(), tab.clone(), window, cx));
+            let _url_sub =
+                cx.subscribe_in(&url_bar, window, |this, _, ev: &UrlBarEvent, window, cx| {
+                    let UrlBarEvent::OpenVariables { name } = ev;
+                    this.open_variables(name.clone(), window, cx);
+                });
             let views = TabViews {
-                url_bar: cx.new(|cx| UrlBar::new(w.clone(), tab.clone(), window, cx)),
+                url_bar,
+                _url_sub,
                 request: cx.new(|cx| RequestPane::new(w.clone(), tab.clone(), window, cx)),
                 response: cx.new(|cx| ResponsePane::new(w.clone(), tab.clone(), window, cx)),
                 _sub: cx.subscribe(&tab, |_, _, _, cx| cx.notify()),
@@ -937,6 +1198,7 @@ impl WorkspaceView {
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.tab_views(window, cx);
+        self.sync_menus(cx);
         // The callback runs after this frame is drawn, so `contains_focused`
         // reflects the new tree; focus that moved meanwhile is left alone.
         let focus = self.focus.clone();
@@ -1047,14 +1309,20 @@ impl Render for WorkspaceView {
             .children(banner)
             .child(content);
 
-        let layout = h_resizable("root")
-            .child(
+        let mut layout = h_resizable("root");
+        if self.sidebar_shown {
+            layout = layout.child(
                 resizable_panel()
                     .size(px(240.))
                     .size_range(px(120.)..px(sidebar_max(f32::from(window.viewport_size().width))))
                     .child(self.sidebar.clone()),
-            )
-            .child(resizable_panel().child(main));
+            );
+        }
+        let layout = layout.child(resizable_panel().child(main));
+        let menu_bar = self
+            .menu_bar
+            .clone()
+            .map(|bar| div().w_full().h(px(28.)).flex_none().child(bar));
 
         let overlay = self.palette.as_ref().map(|(p, _)| {
             div()
@@ -1222,6 +1490,67 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|this, _: &KeepMine, _, cx| {
                 this.with_active(cx, |w, tab, cx| w.keep_mine(tab, cx));
             }))
+            .on_action(cx.listener(|this, _: &NewFolder, window, cx| {
+                this.sidebar_shown = true;
+                this.sidebar
+                    .update(cx, |s, cx| s.begin_create(true, window, cx));
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &FormatBody, window, cx| {
+                let editor = this
+                    .active_views(cx)
+                    .map(|v| v.request.read(cx).body_editor().clone());
+                if let Some(editor) = editor {
+                    editor.update(cx, |b, cx| b.format(window, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ShowExplain, _, cx| {
+                let pane = this.active_views(cx).map(|v| v.response.clone());
+                if let Some(pane) = pane {
+                    pane.update(cx, |p, cx| p.select_sub_tab(ResponseSubTab::Explain, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &CopyResolvedUrl, window, cx| {
+                let bar = this.active_views(cx).map(|v| v.url_bar.clone());
+                if let Some(bar) = bar {
+                    bar.update(cx, |b, cx| b.copy_resolved(false, window, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &CopyAsCurl, _, cx| this.copy_curl(false, cx)))
+            .on_action(cx.listener(|this, _: &CopyAsCurlSecrets, window, cx| {
+                this.on_copy_curl_secrets(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &DeleteRequest, window, cx| {
+                this.on_delete_request(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SaveAndClose, window, cx| {
+                this.on_save_and_close(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+                this.sidebar_shown = !this.sidebar_shown;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ThemeSystem, window, cx| {
+                this.set_theme(ThemeMode::System, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ThemeLight, window, cx| {
+                this.set_theme(ThemeMode::Light, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ThemeDark, window, cx| {
+                this.set_theme(ThemeMode::Dark, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SecretsKeychain, _, cx| this.move_secrets(true, cx)))
+            .on_action(cx.listener(|this, _: &SecretsFile, _, cx| this.move_secrets(false, cx)))
+            .on_action(cx.listener(|this, _: &SelectEnv1, _, cx| this.select_env_at(0, cx)))
+            .on_action(cx.listener(|this, _: &SelectEnv2, _, cx| this.select_env_at(1, cx)))
+            .on_action(cx.listener(|this, _: &SelectEnv3, _, cx| this.select_env_at(2, cx)))
+            .on_action(cx.listener(|this, _: &SelectEnv4, _, cx| this.select_env_at(3, cx)))
+            .on_action(cx.listener(|this, _: &SelectEnv5, _, cx| this.select_env_at(4, cx)))
+            .on_action(cx.listener(|this, _: &SelectEnv6, _, cx| this.select_env_at(5, cx)))
+            .on_action(cx.listener(|this, _: &SelectEnv7, _, cx| this.select_env_at(6, cx)))
+            .on_action(cx.listener(|this, _: &SelectEnv8, _, cx| this.select_env_at(7, cx)))
+            .on_action(cx.listener(|this, _: &SelectEnv9, _, cx| this.select_env_at(8, cx)))
+            .children(menu_bar)
             .child(div().flex_1().min_h_0().child(layout))
             .children(self.notice.clone().map(|n| {
                 div()
@@ -1294,5 +1623,74 @@ mod tests {
         assert_eq!(next_theme(ThemeMode::System), ThemeMode::Light);
         assert_eq!(next_theme(ThemeMode::Light), ThemeMode::Dark);
         assert_eq!(next_theme(ThemeMode::Dark), ThemeMode::System);
+    }
+
+    use wisp_core::resolve::{Location, VarEntry, VarRow, VarSource};
+
+    fn row(name: &str, used: bool, set: bool) -> VarRow {
+        VarRow {
+            name: name.into(),
+            used_at: if used {
+                vec![Location::Url]
+            } else {
+                Vec::new()
+            },
+            winner: set.then(|| VarEntry {
+                source: VarSource::Request,
+                raw: "v".into(),
+                sent: Some("v".into()),
+                secret: false,
+            }),
+            shadowed: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn send_ask_none_missing_when_every_used_name_has_a_value() {
+        let l = VarListing {
+            rows: vec![row("a", true, true), row("unused", false, false)],
+        };
+        assert!(missing_values(&l).is_empty());
+    }
+
+    #[test]
+    fn send_ask_lists_the_used_names_with_no_value() {
+        let l = VarListing {
+            rows: vec![
+                row("a", true, false),
+                row("b", true, true),
+                row("c", true, false),
+            ],
+        };
+        let m = missing_values(&l);
+        assert_eq!(m, ["a", "c"]);
+        assert_eq!(send_ask_text(&m), "No value for: a, c. Send anyway?");
+        assert_eq!(send_ask_text(&m[..1]), "No value for: a. Send anyway?");
+    }
+
+    #[test]
+    fn send_ask_ignores_dynamic_names() {
+        use wisp_core::request::CollectionDefaults;
+        use wisp_core::request::Request;
+        use wisp_core::resolve::Scope;
+        let req = Request {
+            url: "http://x.test/{{$uuid}}/{{$timestamp}}".into(),
+            ..Request::default()
+        };
+        let defaults = CollectionDefaults::default();
+        let scope = Scope {
+            collection: &defaults,
+            folders: Vec::new(),
+            environment: None,
+        };
+        assert!(missing_values(&list_vars(&req, &scope)).is_empty());
+    }
+
+    #[test]
+    fn send_ask_buttons_map_to_send_cancel_and_open_variables() {
+        assert_eq!(missing_answer(Some(0)), MissingAnswer::Send);
+        assert_eq!(missing_answer(Some(1)), MissingAnswer::Cancel);
+        assert_eq!(missing_answer(Some(2)), MissingAnswer::OpenVariables);
+        assert_eq!(missing_answer(None), MissingAnswer::Cancel);
     }
 }
