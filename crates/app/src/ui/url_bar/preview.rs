@@ -418,6 +418,20 @@ mod tests {
     const SECRET: &str = "s3cr/et value";
 
     #[test]
+    fn debug_redacts_secret_text() {
+        let s = SecretText::new("tok", SECRET);
+        for text in [format!("{s:?}"), format!("{s:#?}")] {
+            assert!(!text.contains("s3cr"), "{text}");
+            assert!(text.contains("tok"), "{text}");
+            assert!(text.contains("<redacted>"), "{text}");
+        }
+        let p = Piece::Secret(s);
+        for text in [format!("{p:?}"), format!("{p:#?}")] {
+            assert!(!text.contains("s3cr"), "{text}");
+        }
+    }
+
+    #[test]
     fn secret_in_a_path_param_and_query_is_masked_by_scan() {
         let col = CollectionDefaults::default();
         let env = Environment {

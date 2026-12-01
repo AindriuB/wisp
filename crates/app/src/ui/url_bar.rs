@@ -405,12 +405,7 @@ impl UrlBar {
             cx.subscribe_in(&tab, window, Self::on_tab),
             cx.subscribe(&workspace, Self::on_workspace),
             cx.observe(&workspace, |_, _, cx| cx.notify()),
-            cx.on_focus_out(&focus, window, |this, _, _, cx| {
-                if this.reveal.hide() {
-                    this.reveal_timer = None;
-                    cx.notify();
-                }
-            }),
+            cx.on_focus_out(&focus, window, |this, _, _, cx| this.on_blur(cx)),
         ];
         let mut this = Self {
             workspace,
@@ -711,6 +706,30 @@ impl UrlBar {
         cx.notify();
     }
 
+    /// Focus left the bar (card included): close the card and re-mask the line.
+    fn on_blur(&mut self, cx: &mut Context<Self>) {
+        let closed = self.card.take().is_some();
+        if closed {
+            self.editor = None;
+        }
+        let hidden = self.reveal.hide();
+        if hidden {
+            self.reveal_timer = None;
+        }
+        if closed || hidden {
+            cx.notify();
+        }
+    }
+
+    /// A mouse press landed outside the open card: close it. A press on a token chip
+    /// then opens that chip's card through its click.
+    pub(super) fn close_card(&mut self, cx: &mut Context<Self>) {
+        if self.card.take().is_some() {
+            self.editor = None;
+            cx.notify();
+        }
+    }
+
     /// Close the card, or re-mask a reveal. True if there was something to dismiss.
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.card.take().is_some() {
@@ -765,7 +784,9 @@ impl UrlBar {
         );
     }
 
-    /// Pin the card of `name` at `bounds`. Keyboard activation moves focus to its first button.
+    /// Pin the card of `name` at `bounds`. Keyboard activation moves focus to its first
+    /// button; a card with no buttons (a dynamic token) leaves focus in the URL field, so
+    /// Escape still reaches the bar.
     fn open_card(
         &mut self,
         name: String,
@@ -782,7 +803,12 @@ impl UrlBar {
             bounds,
             pinned: true,
         });
-        if keyboard {
+        let has_button = self
+            .card
+            .as_ref()
+            .and_then(|c| self.cards.get(&c.name))
+            .is_some_and(|m| !m.actions().is_empty());
+        if keyboard && has_button {
             window.focus(&self.card_focus, cx);
         }
         cx.notify();
@@ -1716,5 +1742,87 @@ mod tests {
             assert!(b.card.is_none(), "escape closes the card");
             assert!(b.input.read(cx).focus_handle(cx).is_focused(window));
         });
+    }
+
+    fn view_for<'a>(
+        url: &str,
+        cx: &'a mut gpui::TestAppContext,
+    ) -> (Entity<UrlBar>, &'a mut gpui::VisualTestContext) {
+        use crate::settings::Settings;
+        use std::sync::Arc;
+        use wisp_storage::vault::MemoryStore;
+        cx.update(gpui_component::init);
+        let workspace = cx.new(|cx| {
+            Workspace::new(
+                Settings::default(),
+                None,
+                None,
+                Arc::new(MemoryStore::new()),
+                cx,
+            )
+        });
+        let tab = workspace.update(cx, |w, cx| w.new_scratch_tab(url.into(), cx));
+        let (bar, vcx) = cx.add_window_view(|window, cx| UrlBar::new(workspace, tab, window, cx));
+        vcx.run_until_parked();
+        (bar, vcx)
+    }
+
+    #[gpui::test]
+    fn keyboard_card_on_a_dynamic_token_keeps_focus_and_closes_on_escape(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (bar, vcx) = view_for("https://h.test/{{$uuid}}", cx);
+        bar.update_in(vcx, |b, window, cx| {
+            let range = b.input.read(cx).tokens()[0].range();
+            b.input.update(cx, |s, cx| {
+                s.focus(window, cx);
+                s.set_selected_range(range, cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("alt-enter");
+        vcx.run_until_parked();
+        bar.update_in(vcx, |b, window, cx| {
+            assert_eq!(b.card.as_ref().map(|c| c.name.as_str()), Some("$uuid"));
+            assert!(
+                b.input.read(cx).focus_handle(cx).is_focused(window),
+                "a card with no buttons leaves focus in the URL field"
+            );
+        });
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        bar.update_in(vcx, |b, window, cx| {
+            assert!(b.card.is_none(), "escape closes the card");
+            assert!(b.input.read(cx).focus_handle(cx).is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    fn a_pinned_card_closes_when_focus_leaves_the_bar(cx: &mut gpui::TestAppContext) {
+        let (bar, vcx) = view_for("https://h.test/{{gone}}", cx);
+        // Focus events only fire in an active window.
+        vcx.update(|window, _| window.activate_window());
+        vcx.run_until_parked();
+        bar.update_in(vcx, |b, window, cx| {
+            b.input.update(cx, |s, cx| s.focus(window, cx));
+            b.open_card("gone".into(), Bounds::default(), false, window, cx);
+        });
+        vcx.run_until_parked();
+        assert!(bar.read_with(vcx, |b, _| b.card.is_some()));
+        bar.update_in(vcx, |b, window, cx| {
+            assert!(
+                b.focus.contains_focused(window, cx),
+                "the URL field is inside the bar"
+            );
+        });
+        vcx.update(|window, cx| {
+            window.blur(cx);
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        assert!(
+            bar.read_with(vcx, |b, _| b.card.is_none()),
+            "focus leaving the bar closes the pinned card"
+        );
     }
 }

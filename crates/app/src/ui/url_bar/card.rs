@@ -200,6 +200,7 @@ pub(super) fn render(
     let mut card = div()
         .id("token-card")
         .occlude()
+        .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_card(cx)))
         .w(CARD_WIDTH)
         .flex()
         .flex_col()
