@@ -11,8 +11,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    App, AppContext as _, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement, Render, SharedString,
+    AnyWindowHandle, App, AppContext as _, Context, DismissEvent, Entity, EventEmitter,
+    FocusHandle, Hsla, InteractiveElement as _, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement as _, Styled, Subscription, Window, div, px,
 };
 use gpui_component::IconName;
@@ -168,6 +168,10 @@ pub struct VariablesView {
     target_tab: Option<Entity<RequestTab>>,
     message: Option<String>,
     saving: bool,
+    /// Asking Save / Discard / Cancel before closing with unsaved edits.
+    closing: bool,
+    /// The window to close the view in once a Save started from the close prompt succeeds.
+    close_after_save: Option<AnyWindowHandle>,
     name_input: Entity<InputState>,
     value_input: Entity<InputState>,
     secret_input: Entity<InputState>,
@@ -232,6 +236,8 @@ impl VariablesView {
             target_tab: None,
             message: None,
             saving: false,
+            closing: false,
+            close_after_save: None,
             name_input,
             value_input,
             secret_input,
@@ -384,13 +390,87 @@ impl VariablesView {
         self.message.as_deref()
     }
 
+    /// Close the view: the close button, Escape and ⌘⇧V. With unsaved edits it asks first
+    /// (Save / Discard / Cancel); asked again while asking, it cancels.
     pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending.is_empty() {
+            self.dismiss(window, cx);
+        } else if self.closing {
+            self.answer_close(CloseAnswer::Cancel, window, cx);
+        } else {
+            self.closing = true;
+            cx.notify();
+        }
+    }
+
+    fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.closing = false;
+        self.close_after_save = None;
         if let Some(h) = self.prev_focus.take() {
             window.focus(&h, cx);
         }
         cx.emit(DismissEvent);
     }
 
+    #[cfg(test)]
+    pub fn asking_to_close(&self) -> bool {
+        self.closing
+    }
+
+    /// The answer to "Save your changes before closing?".
+    pub fn answer_close(
+        &mut self,
+        answer: CloseAnswer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.closing = false;
+        match answer {
+            CloseAnswer::Cancel => {}
+            CloseAnswer::Discard => {
+                self.discard(cx);
+                self.dismiss(window, cx);
+                return;
+            }
+            CloseAnswer::Save => {
+                // Save as the button does; a blocked Save leaves its note and the view open.
+                self.save(cx);
+                if self.saving {
+                    self.close_after_save = Some(window.window_handle());
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// After a Save started from the close prompt: close once everything is written.
+    fn close_if_saved(&mut self, cx: &mut Context<Self>) {
+        let Some(handle) = self.close_after_save.take() else {
+            return;
+        };
+        if !self.pending.is_empty() {
+            return;
+        }
+        let this = cx.entity();
+        cx.defer(move |cx| {
+            handle
+                .update(cx, |_, window, cx| {
+                    this.update(cx, |v, cx| v.dismiss(window, cx))
+                })
+                .ok();
+        });
+    }
+}
+
+/// The close prompt's buttons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseAnswer {
+    Save,
+    Discard,
+    Cancel,
+}
+
+impl VariablesView {
     fn env_action(&mut self, action: EnvAction, cx: &mut Context<Self>) {
         self.workspace
             .update(cx, |w, cx| w.request_env_action(action, cx));
@@ -751,6 +831,7 @@ impl VariablesView {
             None => "Saved; request variables are in the tab: save the request to keep them".into(),
             Some((name, e)) => format!("{name} was not saved: {e}"),
         });
+        self.close_if_saved(cx);
         cx.notify();
     }
 }
@@ -1177,6 +1258,38 @@ impl Render for VariablesView {
         }
         if let Some(ed) = self.editor.clone() {
             body = body.child(self.render_editor(&ed, &s, cx));
+        }
+        if self.closing && !self.pending.is_empty() {
+            let n = self.pending.len();
+            body = body.child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(format!(
+                        "Save {n} unsaved change{} before closing?",
+                        if n == 1 { "" } else { "s" }
+                    ))
+                    .child(
+                        style::primary("var-close-save", "Save", ButtonSize::Small).on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.answer_close(CloseAnswer::Save, window, cx)
+                            }),
+                        ),
+                    )
+                    .child(
+                        style::destructive("var-close-discard", "Discard", ButtonSize::Small)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.answer_close(CloseAnswer::Discard, window, cx)
+                            })),
+                    )
+                    .child(
+                        style::quiet("var-close-cancel", "Cancel", ButtonSize::Small).on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.answer_close(CloseAnswer::Cancel, window, cx)
+                            }),
+                        ),
+                    ),
+            );
         }
         if let Some(m) = &self.message {
             body = body.child(div().text_sm().child(m.clone()));

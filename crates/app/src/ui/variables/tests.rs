@@ -929,3 +929,111 @@ fn remove_from_env_removes_the_environment_layer(cx: &mut TestAppContext) {
             .any(|v| v.name == "token" && v.value == "req-token")
     );
 }
+
+// ---- closing with unsaved edits (f-hy9t) ----
+
+fn watch_dismiss(
+    v: &Entity<VariablesView>,
+    cx: &mut VisualTestContext,
+) -> std::rc::Rc<std::cell::Cell<bool>> {
+    let done = std::rc::Rc::new(std::cell::Cell::new(false));
+    let d = done.clone();
+    cx.update(|_, cx| {
+        cx.subscribe(v, move |_, _: &DismissEvent, _| d.set(true))
+            .detach()
+    });
+    done
+}
+
+/// Closing with nothing pending closes at once, as before.
+#[gpui::test]
+fn closing_with_nothing_pending_closes(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    let (v, cx) = &mut view(&fx, cx);
+    let dismissed = watch_dismiss(v, cx);
+    v.update_in(cx, |v, window, cx| v.close(window, cx));
+    assert!(dismissed.get());
+}
+
+/// Closing with pending edits asks; Cancel keeps the view and the edits.
+#[gpui::test]
+fn closing_with_pending_edits_asks_and_cancel_keeps_them(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    let (v, cx) = &mut view(&fx, cx);
+    let dismissed = watch_dismiss(v, cx);
+    v.update_in(cx, |v, window, cx| {
+        v.hold(vec![edit("plain", "kept", false, Place::Environment)], cx);
+        v.close(window, cx);
+        assert!(v.asking_to_close());
+    });
+    assert!(!dismissed.get(), "the edits were not dropped silently");
+    v.update_in(cx, |v, window, cx| {
+        v.answer_close(CloseAnswer::Cancel, window, cx);
+        assert!(!v.asking_to_close());
+        assert_eq!(v.pending().len(), 1);
+    });
+    cx.run_until_parked();
+    assert!(!dismissed.get());
+}
+
+/// Discard closes without writing anything.
+#[gpui::test]
+fn close_and_discard_closes_without_writing(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    let (v, cx) = &mut view(&fx, cx);
+    let dismissed = watch_dismiss(v, cx);
+    v.update_in(cx, |v, window, cx| {
+        v.hold(
+            vec![edit("plain", "dropped", false, Place::Environment)],
+            cx,
+        );
+        v.close(window, cx);
+        v.answer_close(CloseAnswer::Discard, window, cx);
+    });
+    cx.run_until_parked();
+    assert!(dismissed.get());
+    assert!(!read(&fx, "environments/dev.toml").contains("dropped"));
+}
+
+/// Save writes the edits, then closes.
+#[gpui::test]
+fn close_and_save_writes_then_closes(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    let (v, cx) = &mut view(&fx, cx);
+    let dismissed = watch_dismiss(v, cx);
+    v.update_in(cx, |v, window, cx| {
+        v.hold(
+            vec![edit("plain", "written", false, Place::Environment)],
+            cx,
+        );
+        v.close(window, cx);
+        v.answer_close(CloseAnswer::Save, window, cx);
+    });
+    cx.run_until_parked();
+    assert!(read(&fx, "environments/dev.toml").contains("written"));
+    assert!(dismissed.get());
+}
+
+/// A blocked Save keeps the view open with the block note.
+#[gpui::test]
+fn close_and_save_when_blocked_stays_open_with_the_note(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    let (v, cx) = &mut view(&fx, cx);
+    let dismissed = watch_dismiss(v, cx);
+    v.update(cx, |v, cx| {
+        v.hold(vec![edit("plain", "waits", false, Place::Environment)], cx)
+    });
+    let root = fx.root.clone();
+    fx.ws.update(cx, |w, cx| w.reload_environment(&root, cx));
+    v.update_in(cx, |v, window, cx| {
+        v.close(window, cx);
+        v.answer_close(CloseAnswer::Save, window, cx);
+        assert!(!v.saving);
+        let m = v.message().unwrap_or_default().to_string();
+        assert!(m.contains("still loading"), "{m}");
+        assert_eq!(v.pending().len(), 1);
+    });
+    cx.run_until_parked();
+    assert!(!dismissed.get());
+    assert!(!read(&fx, "environments/dev.toml").contains("waits"));
+}
