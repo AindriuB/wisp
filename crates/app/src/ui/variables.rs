@@ -26,7 +26,7 @@ use wisp_storage::vault::SecretValue;
 use self::backend::{NEED_BIND, StoreBackend};
 use self::model::{
     Edit, Existing, FolderSlot, Form, MASK, Op, Place, RULE_LINE, RowView, RunResult, SECRET_LABEL,
-    Snapshot, Store, Target, everything, find_pending, masked_name, merge_pending,
+    Snapshot, Store, Target, everything, find_pending, masked_name, merge_pending, merge_removal,
     needs_plain_confirm, place_choices, place_file, place_label, plain_confirm, run_edits,
     save_block, split_rows, store_line,
 };
@@ -702,7 +702,15 @@ impl VariablesView {
             self.target = Some(now);
             self.target_tab = self.tab.clone();
         }
-        merge_pending(&mut self.pending, edit);
+        if delete {
+            if let Err(why) = merge_removal(&mut self.pending, edit) {
+                self.message = Some(why);
+                cx.notify();
+                return;
+            }
+        } else {
+            merge_pending(&mut self.pending, edit);
+        }
         self.editor = None;
         self.message = None;
         self.clear_inputs(window, cx);
@@ -804,7 +812,13 @@ impl VariablesView {
                 })
                 .await;
             // What was written lands in the tab and the workspace even if the view has closed.
+            // A tab closed during the run takes nothing: its request edits stay pending.
+            let tab_open = match &tab {
+                Some(t) => workspace.read_with(cx, |w, _| w.all_tabs().any(|x| x == t)),
+                None => true,
+            };
             if !request_ops.is_empty()
+                && tab_open
                 && let Some(tab) = &tab
             {
                 tab.update(cx, |t, cx| apply_request_ops(t, &request_ops, cx));
@@ -824,9 +838,11 @@ impl VariablesView {
                     }
                 });
             }
-            let to_tab = !request_ops.is_empty();
-            this.update(cx, |v, cx| v.finish_save(sent, result, to_tab, cx))
-                .ok();
+            let to_tab = !request_ops.is_empty() && tab_open;
+            this.update(cx, |v, cx| {
+                v.finish_save(sent, result, to_tab, tab_open, cx)
+            })
+            .ok();
         })
         .detach();
     }
@@ -836,17 +852,37 @@ impl VariablesView {
         sent: Vec<Edit>,
         result: RunResult,
         to_tab: bool,
+        tab_open: bool,
         cx: &mut Context<Self>,
     ) {
         self.saving = false;
         let saved = &sent[..result.saved];
-        // Drop exactly the edits that were written; anything else stays pending.
-        self.pending.retain(|e| !saved.contains(e));
+        // Drop exactly the edits that were written; anything else stays pending. With the tab
+        // gone, the edits that only reached its draft were not applied and stay pending.
+        let title = self
+            .target
+            .as_ref()
+            .map(|t| t.title.clone())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| "The request".into());
+        let unapplied = |i: usize| !tab_open && result.request_edits.contains(&i);
+        let kept: Vec<&Edit> = saved
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| unapplied(*i))
+            .map(|(_, e)| e)
+            .collect();
+        self.pending
+            .retain(|e| kept.contains(&e) || !saved.contains(e));
         if self.pending.is_empty() {
             self.target = None;
             self.target_tab = None;
         }
+        let closed = !tab_open && !kept.is_empty();
         self.message = Some(match &result.error {
+            None if closed => {
+                format!("{title} was closed: request-variable changes were not applied")
+            }
             None if !to_tab => "Saved".into(),
             None => "Saved; request variables are in the tab: save the request to keep them".into(),
             Some((name, e)) => format!("{name} was not saved: {e}"),

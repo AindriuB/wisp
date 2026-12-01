@@ -1170,3 +1170,79 @@ fn store_actions_wait_while_a_save_runs(cx: &mut TestAppContext) {
     let dev = read(&fx, "environments/dev.toml");
     assert!(dev.contains("keychain"), "the store did not move: {dev}");
 }
+
+/// f-zgw8: a request variable that a folder also sets cannot be made secret.
+#[gpui::test]
+fn a_request_variable_shadowed_by_a_folder_cannot_be_made_secret(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    fx.tab.update(cx, |t, cx| {
+        t.edit(
+            |d| {
+                d.vars.push(Var {
+                    name: "host".into(),
+                    value: "mine".into(),
+                })
+            },
+            cx,
+        )
+    });
+    let (v, cx) = &mut view(&fx, cx);
+    v.update_in(cx, |v, window, cx| {
+        v.open_editor(Some("host".into()), window, cx);
+        v.set_secret(true, window, cx);
+        let ed = v.editor.as_ref().unwrap();
+        assert!(!ed.secret);
+        assert_eq!(ed.secret_lock, Some(model::SHADOWED_SECRET_NOTE));
+    });
+}
+
+/// f-ncnw: a tab closed while its Save runs keeps its request edits pending.
+#[gpui::test]
+fn a_tab_closed_mid_save_keeps_its_request_edits_pending(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    let (v, cx) = &mut view(&fx, cx);
+    v.update(cx, |v, cx| {
+        v.hold(
+            vec![
+                edit("rv", "1", false, Place::Request),
+                edit("a", "1", false, Place::Collection),
+            ],
+            cx,
+        );
+        v.save(cx);
+        assert!(v.saving);
+    });
+    let tab = fx.tab.clone();
+    fx.ws.update(cx, |w, cx| w.close_tab_entity(&tab, cx));
+    cx.run_until_parked();
+    v.read_with(cx, |v, _| {
+        assert_eq!(v.pending().len(), 1, "{:?}", v.pending());
+        assert_eq!(v.pending()[0].place, Place::Request);
+        let m = v.message().unwrap_or_default();
+        assert!(
+            m.contains("was closed: request-variable changes were not applied"),
+            "{m}"
+        );
+        assert!(!m.contains("Saved"));
+    });
+    assert!(read(&fx, "collection.toml").contains("a = \"1\""));
+}
+
+/// f-nq6w: a removal for another layer does not replace a pending edit for the name.
+#[gpui::test]
+fn remove_from_env_refuses_while_a_request_edit_is_pending(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    let (v, cx) = &mut view(&fx, cx);
+    v.update_in(cx, |v, window, cx| {
+        v.hold(vec![edit("plain", "x", false, Place::Request)], cx);
+        v.open_editor(Some("plain".into()), window, cx);
+        v.remove_from_env(window, cx);
+        assert_eq!(v.pending().len(), 1);
+        assert_eq!(v.pending()[0].place, Place::Request);
+        let m = v.message().unwrap_or_default().to_string();
+        assert!(
+            m.contains("plain already has an unsaved change for the request"),
+            "{m}"
+        );
+    });
+}
