@@ -20,6 +20,7 @@ no row is one `planner` cannot find, and will re-plan.
 
 | Date | Task IDs | Summary | Heading (grep this exact string) |
 |---|---|---|---|
+| 2026-12-01 | 206, 215 | Variables view with per-layer save; save lifetime fixes (store-mode re-check, plain-vars-only environment save, quit prompt for pending edits) | ## 2026-12-01 — Variables view (task 206) and its save lifetime fixes (task 215) |
 | 2026-11-30 | 200, 202, 203 | 0.6.0 wave 1: palette, scales, buttons and icons; `list_vars`; `to_curl` with masking, `--data-raw`, `--form-string`, `--head` | ## 2026-11-30 — 0.6.0 wave 1: design tokens, variable listing and curl rendering (tasks 200, 202, 203) |
 | 2026-11-30 | 201 | spike: in-crate JSON highlighter behind `trait Language` (+16,528 B vs syntect +1,107,088 B), per-row-height wrapping for the response list, `AppMenuBar` for in-window menus, `InlineToken` token cards, `WISP_SCENE` CI screens | ## 2026-11-30 — GPUI limits spike for 0.6.0 (task 201) |
 | 2026-11-21 | 198 | 0.5.0 head measured (Windows GUI 15,823,872 B, under soft line and gate; CLIs under 7 MiB) and release dry run green with three archives | ## 2026-11-21 — 0.5.0 size measured and release dry run (task 198) |

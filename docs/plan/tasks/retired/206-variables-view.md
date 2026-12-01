@@ -62,3 +62,6 @@ replaces the environment secrets panel and absorbs the request's Vars tab.
 - The top-bar Variables button (211), the menu items and the token-card subscription (209).
 - Per-variable descriptions, a precedence change or any new persisted field.
 - Restyling the request sub-tab strip (207).
+
+## Outcome
+Merged by the user on origin in PR #182 (merge 72f49d0, head bacc259) on 2026-12-01, after four review rounds past the cap without converging. It was merged with P1 f-1xe3 and several P2s still open; task 215 fixed them. rig keeps the task `stopped` (no route to merged), so the docs are the record. Still open and in PLAN: f-51tf, f-br65.
