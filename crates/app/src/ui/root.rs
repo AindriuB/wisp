@@ -17,7 +17,7 @@ use crate::actions::{
     CancelRequest, ChooseCaFile, ClearCaFile, ClearHistory, CloseCollection, CloseTab, KeepMine,
     NewCollection, NewEnvironment, NewRequest, NextTab, OpenCollection, OpenImport, OpenPalette,
     PrevTab, ReloadFromDisk, SaveRequest, SendRequest, ShareKeychainSecrets, ShowCookieJar,
-    ShowEnvSecrets, ShowHistory, SwitchEnvironment, ToggleConfirmSend, ToggleHistoryBodies,
+    ShowHistory, ShowVariables, SwitchEnvironment, ToggleConfirmSend, ToggleHistoryBodies,
     ToggleLayout, ToggleSystemTrust, ToggleTheme,
 };
 use crate::guard::{self, Answer, Next};
@@ -29,7 +29,6 @@ use crate::theme;
 use crate::ui::collections::CloseRequested;
 use crate::ui::cookie_jar::CookieJarView;
 use crate::ui::create::{self, NewEnvironmentView};
-use crate::ui::env_secrets::EnvSecretsView;
 use crate::ui::history::HistoryView;
 use crate::ui::import::ImportView;
 use crate::ui::palette::PaletteView;
@@ -37,6 +36,7 @@ use crate::ui::request::RequestPane;
 use crate::ui::response::ResponsePane;
 use crate::ui::sidebar::Sidebar;
 use crate::ui::url_bar::{UrlBar, active_guard_state};
+use crate::ui::variables::VariablesView;
 use crate::vault::{BannerAction, EnvAction, PromptSpec};
 use crate::workspace::{CloseStep, Workspace, WorkspaceEvent, close_step, confirmed_open};
 
@@ -107,7 +107,8 @@ pub struct WorkspaceView {
     new_env: Option<(Entity<NewEnvironmentView>, Subscription)>,
     history: Option<(Entity<HistoryView>, Subscription)>,
     cookies: Option<(Entity<CookieJarView>, Subscription)>,
-    secrets: Option<(Entity<EnvSecretsView>, Subscription)>,
+    /// The Variables view; while open it fills the main area in place of the request and response.
+    variables: Option<(Entity<VariablesView>, Subscription)>,
     notice: Option<SharedString>,
     /// Collection roots and environments already offered the `suggest_confirm` hint this run.
     hint_shown: HashSet<(PathBuf, String)>,
@@ -192,7 +193,7 @@ impl WorkspaceView {
             new_env: None,
             history: None,
             cookies: None,
-            secrets: None,
+            variables: None,
             notice: None,
             hint_shown: HashSet::new(),
             focus,
@@ -234,16 +235,47 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    fn toggle_secrets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.secrets.take().is_none() {
-            let panel = cx.new(|cx| EnvSecretsView::new(self.workspace.clone(), window, cx));
-            let sub = cx.subscribe(&panel, |this, _, _: &DismissEvent, cx| {
-                this.secrets = None;
-                cx.notify();
+    /// Open the Variables view on the active request, preselecting `name`. When it is already
+    /// open, only the selection changes.
+    pub fn open_variables(
+        &mut self,
+        name: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = self.workspace.read(cx).active_tab();
+        if let Some((view, _)) = &self.variables {
+            view.update(cx, |v, cx| {
+                if v.tab() != tab.as_ref() {
+                    v.retarget(tab, window, cx);
+                }
+                v.select(name, window, cx)
             });
-            self.secrets = Some((panel, sub));
+            return;
         }
+        let view = cx.new(|cx| VariablesView::new(self.workspace.clone(), tab, name, window, cx));
+        let sub = cx.subscribe(&view, |this, _, _: &DismissEvent, cx| {
+            this.variables = None;
+            cx.notify();
+        });
+        self.variables = Some((view, sub));
         cx.notify();
+    }
+
+    /// ⌘⇧V: open the view, or close it when it is open.
+    fn toggle_variables(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.variables {
+            Some((view, _)) => {
+                let view = view.clone();
+                view.update(cx, |v, cx| v.close(window, cx));
+            }
+            None => self.open_variables(None, window, cx),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn variables_view(&self) -> Option<Entity<VariablesView>> {
+        self.variables.as_ref().map(|(v, _)| v.clone())
     }
 
     /// Ask the user, then run the action behind the button they pressed. Cancel runs nothing.
@@ -965,6 +997,10 @@ impl Render for WorkspaceView {
             .as_ref()
             .and_then(|t| self.views.get(&t.entity_id()))
         {
+            _ if self.variables.is_some() => div()
+                .flex_1()
+                .min_h_0()
+                .children(self.variables.as_ref().map(|(v, _)| v.clone())),
             Some(v) => {
                 let request = div()
                     .size_full()
@@ -1085,19 +1121,6 @@ impl Render for WorkspaceView {
                 .child(d.clone())
         });
 
-        let secrets_overlay = self.secrets.as_ref().map(|(d, _)| {
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .bg(cx.theme().overlay)
-                .flex()
-                .justify_center()
-                .pt(px(60.))
-                .child(d.clone())
-        });
-
         div()
             .id("wisp-root")
             .track_focus(&self.focus)
@@ -1157,8 +1180,8 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|this, _: &ShowCookieJar, window, cx| {
                 this.toggle_cookies(window, cx);
             }))
-            .on_action(cx.listener(|this, _: &ShowEnvSecrets, window, cx| {
-                this.toggle_secrets(window, cx);
+            .on_action(cx.listener(|this, _: &ShowVariables, window, cx| {
+                this.toggle_variables(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ShareKeychainSecrets, _, cx| {
                 this.on_share_secrets(cx);
@@ -1217,7 +1240,6 @@ impl Render for WorkspaceView {
             .children(new_env_overlay)
             .children(history_overlay)
             .children(cookies_overlay)
-            .children(secrets_overlay)
     }
 }
 

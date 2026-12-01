@@ -32,7 +32,7 @@ actions!(
         ChooseCaFile,
         ClearCaFile,
         ToggleConfirmSend,
-        ShowEnvSecrets,
+        ShowVariables,
         ShareKeychainSecrets,
         Quit
     ]
@@ -44,7 +44,7 @@ actions!(wisp, [HideApp, HideOthers, ShowAll]);
 /// Every default binding as (keystroke, action name), with the primary modifier
 /// (`cmd` on macOS, `ctrl` elsewhere) spelled out per platform.
 #[cfg(target_os = "macos")]
-const KEYS: [(&str, &str); 13] = [
+const KEYS: [(&str, &str); 14] = [
     ("cmd-enter", "send"),
     ("cmd-s", "save"),
     ("cmd-k", "palette"),
@@ -58,9 +58,10 @@ const KEYS: [(&str, &str); 13] = [
     ("cmd-q", "quit"),
     ("cmd-h", "hide"),
     ("alt-cmd-h", "hide-others"),
+    ("cmd-shift-v", "variables"),
 ];
 #[cfg(not(target_os = "macos"))]
-const KEYS: [(&str, &str); 11] = [
+const KEYS: [(&str, &str); 12] = [
     ("ctrl-enter", "send"),
     ("ctrl-s", "save"),
     ("ctrl-k", "palette"),
@@ -72,12 +73,16 @@ const KEYS: [(&str, &str); 11] = [
     ("ctrl-shift-tab", "prev"),
     ("escape", "cancel"),
     ("ctrl-q", "quit"),
+    ("ctrl-shift-v", "variables"),
 ];
 
 /// The keystroke of entry `index` in `KEYS`; the order below mirrors it.
 const fn key(index: usize) -> &'static str {
     KEYS[index].0
 }
+
+/// The Variables view's keystroke: last in `KEYS` on every platform.
+const VARIABLES_KEY: &str = KEYS[KEYS.len() - 1].0;
 
 /// Format a keystroke string for display: `⌘K` on macOS, `Ctrl+K` elsewhere.
 /// Falls back to the raw string if it does not parse.
@@ -139,6 +144,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(key(8), PrevTab, None),
         KeyBinding::new(key(9), CancelRequest, None),
         KeyBinding::new(key(10), Quit, None),
+        KeyBinding::new(VARIABLES_KEY, ShowVariables, None),
     ]);
     #[cfg(target_os = "macos")]
     cx.bind_keys([
@@ -217,6 +223,31 @@ mod tests {
             assert_eq!(KEYS[i].1, *n);
             assert_eq!(key(i), KEYS[i].0);
         }
+        assert_eq!(KEYS[KEYS.len() - 1].1, "variables");
+        assert_eq!(VARIABLES_KEY, KEYS[names.len()].0);
+    }
+
+    #[test]
+    fn variables_binding_is_shift_v_with_the_primary_modifier() {
+        let expected = if cfg!(target_os = "macos") {
+            "cmd-shift-v"
+        } else {
+            "ctrl-shift-v"
+        };
+        assert_eq!(VARIABLES_KEY, expected);
+        let shown = if cfg!(target_os = "macos") {
+            format_hint(VARIABLES_KEY, OperatingSystem::Mac)
+        } else {
+            format_hint(VARIABLES_KEY, OperatingSystem::Linux)
+        };
+        assert_eq!(
+            shown,
+            if cfg!(target_os = "macos") {
+                "⇧⌘V"
+            } else {
+                "Ctrl+Shift+V"
+            }
+        );
     }
 
     #[cfg(target_os = "macos")]

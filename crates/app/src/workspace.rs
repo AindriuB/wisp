@@ -1815,6 +1815,26 @@ impl Workspace {
         })
     }
 
+    /// The data directory and secret stores, for writes the Variables view runs off the UI thread.
+    pub fn vault_handle(&self) -> (Option<DataDir>, vault::SharedStores) {
+        (self.data_dir.clone(), self.stores.clone())
+    }
+
+    /// Reload the active environment of the collection at `root` after a write, so its values
+    /// and status reflect what is on disk and in the store.
+    pub fn reload_environment(&mut self, root: &Path, cx: &mut Context<Self>) {
+        let Some(ix) = self.coll_ix(root) else {
+            return;
+        };
+        if let Some(env) = self.collections[ix]
+            .active_env
+            .as_ref()
+            .map(|e| e.name.clone())
+        {
+            self.load_env_at(ix, env, false, cx);
+        }
+    }
+
     /// Run the keychain probe off the UI thread; the panel disables keychain actions on failure.
     pub fn probe_keychain(&mut self, cx: &mut Context<Self>) {
         let stores = self.stores.clone();
