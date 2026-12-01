@@ -25,9 +25,10 @@ use wisp_storage::vault::SecretValue;
 
 use self::backend::{NEED_BIND, StoreBackend};
 use self::model::{
-    Edit, Existing, FolderSlot, MASK, Op, Place, RULE_LINE, RowView, RunResult, SECRET_LABEL,
-    Snapshot, Store, everything, masked_name, needs_plain_confirm, place_choices, place_file,
-    place_label, plain_confirm, run_edits, save_block, secret_lock, split_rows, store_line,
+    Edit, Existing, FolderSlot, Form, MASK, Op, Place, RULE_LINE, RowView, RunResult, SECRET_LABEL,
+    Snapshot, Store, Target, everything, find_pending, masked_name, merge_pending,
+    needs_plain_confirm, place_choices, place_file, place_label, plain_confirm, run_edits,
+    save_block, split_rows, store_line,
 };
 use crate::actions::{CancelRequest, ShareKeychainSecrets};
 use crate::tab::{RequestTab, TabEvent};
@@ -125,18 +126,18 @@ fn env_loaded(w: &Workspace) -> bool {
 /// The open edit panel.
 #[derive(Debug, Clone)]
 struct EditorState {
-    /// `None` while adding a new name: the name input holds it.
+    /// `None` while adding a new name or renaming: the name input holds it.
     name: Option<String>,
-    secret: bool,
-    was_secret: bool,
-    place: Place,
     more: bool,
-    plain_confirmed: bool,
-    existing: Existing,
-    /// Why Secret cannot be checked (a folder or collection variable), if it cannot.
-    secret_lock: Option<&'static str>,
-    /// Renaming this request variable: the name input holds the new name.
-    rename_from: Option<String>,
+    /// The choices, changed only through `Form`'s rule.
+    form: Form,
+}
+
+impl std::ops::Deref for EditorState {
+    type Target = Form;
+    fn deref(&self) -> &Form {
+        &self.form
+    }
 }
 
 impl EditorState {
@@ -162,9 +163,9 @@ pub struct VariablesView {
     store_menu: bool,
     editor: Option<EditorState>,
     pending: Vec<Edit>,
-    /// The environment and tab the pending edits were made against.
-    pending_env: Option<String>,
-    pending_tab: Option<Entity<RequestTab>>,
+    /// Where the pending edits were made, captured on the first Apply; Save writes only there.
+    target: Option<Target>,
+    target_tab: Option<Entity<RequestTab>>,
     message: Option<String>,
     saving: bool,
     name_input: Entity<InputState>,
@@ -227,8 +228,8 @@ impl VariablesView {
             store_menu: false,
             editor: None,
             pending: Vec::new(),
-            pending_env: None,
-            pending_tab: None,
+            target: None,
+            target_tab: None,
             message: None,
             saving: false,
             name_input,
@@ -293,8 +294,10 @@ impl VariablesView {
     pub fn rows(&self, cx: &App) -> (Vec<RowView>, Vec<RowView>) {
         let s = self.snapshot(cx);
         let (mut used, mut unused) = split_rows(&s.listing(), &s.labels());
-        for r in used.iter_mut().chain(unused.iter_mut()) {
-            self.mark(r);
+        if self.here(&s) {
+            for r in used.iter_mut().chain(unused.iter_mut()) {
+                self.mark(r);
+            }
         }
         (used, unused)
     }
@@ -306,14 +309,49 @@ impl VariablesView {
             .env
             .as_ref()
             .map_or_else(Vec::new, |e| everything(e, &s.labels()));
-        for r in &mut rows {
-            self.mark(r);
+        if self.here(&s) {
+            for r in &mut rows {
+                self.mark(r);
+            }
         }
         rows
     }
 
+    fn tab_id(&self) -> Option<u64> {
+        self.tab.as_ref().map(|t| t.entity_id().as_u64())
+    }
+
+    /// The target an edit made now would be bound to.
+    fn current_target(&self, s: &Snapshot) -> Target {
+        s.target(self.tab_id())
+    }
+
+    /// True when the pending edits (if any) were made for what the view shows now.
+    fn here(&self, s: &Snapshot) -> bool {
+        self.target
+            .as_ref()
+            .is_none_or(|t| t.matches(&self.current_target(s)))
+    }
+
+    /// Why Save cannot run now, if it cannot.
+    fn save_blocked(&self, s: &Snapshot, cx: &App) -> Option<String> {
+        let target = self.target.as_ref()?;
+        let w = self.workspace.read(cx);
+        let open = self
+            .target_tab
+            .as_ref()
+            .is_none_or(|t| w.all_tabs().any(|x| x == t));
+        save_block(
+            &self.pending,
+            target,
+            &self.current_target(s),
+            open,
+            env_loaded(w),
+        )
+    }
+
     fn mark(&self, r: &mut RowView) {
-        if let Some(e) = self.pending.iter().find(|e| e.name == r.name) {
+        if let Some(e) = find_pending(&self.pending, &r.name) {
             r.unsaved = true;
             r.missing = false;
             r.secret = e.secret;
@@ -330,6 +368,15 @@ impl VariablesView {
     #[cfg(test)]
     pub fn pending(&self) -> &[Edit] {
         &self.pending
+    }
+
+    /// Make `edits` pending for what the view shows now, as Apply would.
+    #[cfg(test)]
+    pub fn hold(&mut self, edits: Vec<Edit>, cx: &App) {
+        let now = self.current_target(&self.snapshot(cx));
+        self.pending = edits;
+        self.target = Some(now);
+        self.target_tab = self.tab.clone();
     }
 
     #[cfg(test)]
@@ -374,7 +421,8 @@ impl VariablesView {
             .and_then(|r| r.winner.clone());
         let pend = name
             .as_deref()
-            .and_then(|n| self.pending.iter().find(|e| e.name == n))
+            .filter(|_| self.here(&s))
+            .and_then(|n| find_pending(&self.pending, n))
             .cloned();
         let has_env = s.env.is_some();
         let (secret, place, plain) = match (&pend, &winner) {
@@ -410,21 +458,26 @@ impl VariablesView {
             .as_ref()
             .is_some_and(|w| w.source == VarSource::Secret)
             || ex.env_secret;
-        let ed = EditorState {
-            more: matches!(place, Place::Folder(_) | Place::Collection),
-            name,
+        // A pending rename carries on: the panel reopens renaming from the original name.
+        let rename_from = pend.as_ref().and_then(|e| e.rename_from.clone());
+        let form = Form::open(
             secret,
-            was_secret,
             place,
-            plain_confirmed: false,
-            existing: ex,
-            secret_lock: if pend.is_some() {
-                None
-            } else {
-                secret_lock(winner.as_ref().map(|w| &w.source))
-            },
-            rename_from: None,
+            was_secret,
+            ex,
+            winner.as_ref().map(|w| &w.source),
+            rename_from.clone(),
+        );
+        let ed = EditorState {
+            more: matches!(form.place, Place::Folder(_) | Place::Collection),
+            name: if rename_from.is_some() { None } else { name },
+            form,
         };
+        if let (Some(e), Some(_)) = (&pend, &rename_from) {
+            let n = e.name.clone();
+            self.name_input
+                .update(cx, |i, cx| i.set_value(n, window, cx));
+        }
         let value = match &pend {
             Some(e) => Some(e.value.expose().to_string()),
             None => plain,
@@ -447,14 +500,9 @@ impl VariablesView {
         let Some(ed) = self.editor.as_mut() else {
             return;
         };
-        if ed.secret == on || (on && ed.secret_lock.is_some()) {
-            return;
-        }
         let was_masked = ed.masked();
-        ed.secret = on;
-        ed.plain_confirmed = false;
-        if on {
-            ed.place = Place::Environment;
+        ed.form.set_secret(on);
+        if ed.secret {
             ed.more = false;
         }
         if was_masked == ed.masked() {
@@ -473,10 +521,8 @@ impl VariablesView {
     }
 
     pub fn set_place(&mut self, place: Place, cx: &mut Context<Self>) {
-        if let Some(ed) = self.editor.as_mut()
-            && !ed.secret
-        {
-            ed.place = place;
+        if let Some(ed) = self.editor.as_mut() {
+            ed.form.set_place(place);
         }
         cx.notify();
     }
@@ -498,20 +544,9 @@ impl VariablesView {
             return;
         }
         let snap = self.snapshot(cx);
-        let has_env = snap.env.is_some();
-        let env_name = snap.env.as_ref().map(|e| e.name.clone());
-        if !self.pending.is_empty()
-            && (self.pending_env != env_name || self.pending_tab != self.tab)
-        {
-            self.message = Some(
-                "Save or discard the unsaved changes made for the other request or environment first"
-                    .into(),
-            );
-            cx.notify();
-            return;
-        }
-        if !delete && needs_plain_confirm(ed.was_secret, ed.secret, ed.plain_confirmed) {
-            self.message = Some("Confirm writing the value in plain text first".into());
+        let now = self.current_target(&snap);
+        if let Some(why) = self.target.as_ref().and_then(|t| t.apply_block(&now)) {
+            self.message = Some(why);
             cx.notify();
             return;
         }
@@ -520,34 +555,22 @@ impl VariablesView {
         } else {
             SecretValue::new(self.value_input.read(cx).value().to_string())
         };
-        let edit = Edit {
-            name: self.editor_name(&ed, cx),
-            value,
-            secret: if delete {
-                ed.place != Place::Request && ed.existing.env_secret
-            } else {
-                ed.secret
-            },
-            place: match (delete, ed.place) {
-                (true, Place::Request) => Place::Request,
-                (true, _) => Place::Environment,
-                (false, p) => p,
-            },
-            delete,
-            rename_from: ed.rename_from.clone(),
+        let edit = match ed
+            .form
+            .edit(self.editor_name(&ed, cx), value, delete, snap.env.is_some())
+        {
+            Ok(e) => e,
+            Err(e) => {
+                self.message = Some(e.into());
+                cx.notify();
+                return;
+            }
+        };
+        if self.target.is_none() {
+            self.target = Some(now);
+            self.target_tab = self.tab.clone();
         }
-        .normalised();
-        if let Err(e) = edit.validate(has_env) {
-            self.message = Some(e.into());
-            cx.notify();
-            return;
-        }
-        if self.pending.is_empty() {
-            self.pending_env = env_name;
-            self.pending_tab = self.tab.clone();
-        }
-        self.pending.retain(|e| e.name != edit.name);
-        self.pending.push(edit);
+        merge_pending(&mut self.pending, edit);
         self.editor = None;
         self.message = None;
         self.clear_inputs(window, cx);
@@ -567,48 +590,52 @@ impl VariablesView {
         let Some(ed) = self.editor.as_mut() else {
             return;
         };
-        ed.place = Place::Request;
-        ed.secret = false;
-        ed.secret_lock = None;
         if rename {
-            ed.name = None;
-            ed.rename_from = Some(name.clone());
-            self.name_input
-                .update(cx, |i, cx| i.set_value(name, window, cx));
+            // A pending rename is already open renaming; keep the new name it holds.
+            if ed.rename_from.is_none() {
+                ed.name = None;
+                ed.form.rename(Some(name.clone()));
+                self.name_input
+                    .update(cx, |i, cx| i.set_value(name, window, cx));
+            }
             cx.notify();
         } else {
+            // Removing a renamed variable removes it under its original name.
+            ed.name = Some(name);
+            ed.form.rename(None);
+            ed.form.set_secret(false);
+            ed.form.set_place(Place::Request);
             self.apply_editor(true, window, cx);
         }
     }
 
     pub fn discard(&mut self, cx: &mut Context<Self>) {
         self.pending.clear();
-        self.pending_env = None;
-        self.pending_tab = None;
+        self.target = None;
+        self.target_tab = None;
         self.message = None;
         cx.notify();
     }
 
     /// Write every pending edit through the existing storage and vault calls, off the UI thread.
-    /// Stops at the first failure and keeps it and every later edit pending.
+    /// Stops at the first failure and keeps it and every later edit pending. Runs only while the
+    /// request the edits were made for is in front, unchanged, so the snapshot is the target's.
     pub fn save(&mut self, cx: &mut Context<Self>) {
         if self.pending.is_empty() || self.saving {
             return;
         }
-        let s = self.snapshot(cx);
-        let loaded = env_loaded(self.workspace.read(cx));
-        let active = s.env.as_ref().map(|e| e.name.as_str());
-        if let Some(why) = save_block(&self.pending, self.pending_env.as_deref(), active, loaded) {
+        let s = snapshot(self.workspace.read(cx), self.target_tab.as_ref(), cx);
+        if let Some(why) = self.save_blocked(&self.snapshot(cx), cx) {
             self.message = Some(why);
             cx.notify();
             return;
         }
+        let loaded = env_loaded(self.workspace.read(cx));
         let (data, stores) = self.workspace.read(cx).vault_handle();
         let edits = self.pending.clone();
         let env = s.env.clone();
         let root = s.root.clone();
-        // Request edits apply to the tab they were made for, whatever is in front now.
-        let tab = self.pending_tab.clone().or_else(|| self.tab.clone());
+        let tab = self.target_tab.clone();
         let request = tab
             .as_ref()
             .map(|t| t.read(cx).draft.vars.clone())
@@ -629,6 +656,7 @@ impl VariablesView {
             collection: s.collection.clone(),
             request_ops: Vec::new(),
         };
+        let workspace = self.workspace.clone();
         self.saving = true;
         self.message = Some("Saving…".into());
         cx.notify();
@@ -641,77 +669,73 @@ impl VariablesView {
                     (r, b.request_ops)
                 })
                 .await;
-            this.update(cx, |v, cx| {
-                v.finish_save(root, tab, sent, result, request_ops, cx)
-            })
-            .ok();
+            // What was written lands in the tab and the workspace even if the view has closed.
+            if !request_ops.is_empty()
+                && let Some(tab) = &tab
+            {
+                tab.update(cx, |t, cx| apply_request_ops(t, &request_ops, cx));
+            }
+            let saved = &sent[..result.saved];
+            let touched_env = saved.iter().any(model::touches_env);
+            let touched_tree = saved
+                .iter()
+                .any(|e| matches!(e.place, Place::Folder(_) | Place::Collection) && !e.secret);
+            if !root.as_os_str().is_empty() {
+                workspace.update(cx, |w, cx| {
+                    if touched_tree {
+                        w.reload_tree_of(&root, cx);
+                    }
+                    if touched_env {
+                        w.reload_environment(&root, cx);
+                    }
+                });
+            }
+            let to_tab = !request_ops.is_empty();
+            this.update(cx, |v, cx| v.finish_save(sent, result, to_tab, cx))
+                .ok();
         })
         .detach();
     }
 
     fn finish_save(
         &mut self,
-        root: PathBuf,
-        tab: Option<Entity<RequestTab>>,
         sent: Vec<Edit>,
         result: RunResult,
-        request_ops: Vec<Op>,
+        to_tab: bool,
         cx: &mut Context<Self>,
     ) {
         self.saving = false;
-        if !request_ops.is_empty()
-            && let Some(tab) = &tab
-        {
-            tab.update(cx, |t, cx| {
-                t.edit(
-                    |d| {
-                        for op in &request_ops {
-                            match op {
-                                Op::SetRequestVar { name, value } => {
-                                    model::set_var(&mut d.vars, name, value)
-                                }
-                                Op::RemoveRequestVar { name } => {
-                                    model::remove_var(&mut d.vars, name)
-                                }
-                                Op::RenameRequestVar { from, to } => {
-                                    model::rename_var(&mut d.vars, from, to)
-                                }
-                                _ => {}
-                            }
-                        }
-                    },
-                    cx,
-                )
-            });
-        }
         let saved = &sent[..result.saved];
-        let touched_env = saved.iter().any(model::touches_env);
-        let touched_tree = saved
-            .iter()
-            .any(|e| matches!(e.place, Place::Folder(_) | Place::Collection) && !e.secret);
         // Drop exactly the edits that were written; anything else stays pending.
         self.pending.retain(|e| !saved.contains(e));
         if self.pending.is_empty() {
-            self.pending_env = None;
-            self.pending_tab = None;
+            self.target = None;
+            self.target_tab = None;
         }
         self.message = Some(match &result.error {
-            None if request_ops.is_empty() => "Saved".into(),
+            None if !to_tab => "Saved".into(),
             None => "Saved; request variables are in the tab: save the request to keep them".into(),
             Some((name, e)) => format!("{name} was not saved: {e}"),
         });
-        if !root.as_os_str().is_empty() {
-            self.workspace.update(cx, |w, cx| {
-                if touched_tree {
-                    w.reload_tree_of(&root, cx);
-                }
-                if touched_env {
-                    w.reload_environment(&root, cx);
-                }
-            });
-        }
         cx.notify();
     }
+}
+
+/// Apply request-variable changes to the tab's draft, in order.
+fn apply_request_ops(t: &mut RequestTab, ops: &[Op], cx: &mut Context<RequestTab>) {
+    t.edit(
+        |d| {
+            for op in ops {
+                match op {
+                    Op::SetRequestVar { name, value } => model::set_var(&mut d.vars, name, value),
+                    Op::RemoveRequestVar { name } => model::remove_var(&mut d.vars, name),
+                    Op::RenameRequestVar { from, to } => model::rename_var(&mut d.vars, from, to),
+                    _ => {}
+                }
+            }
+        },
+        cx,
+    )
 }
 
 // ---- render ----
@@ -939,7 +963,7 @@ impl VariablesView {
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             if let Some(ed) = this.editor.as_mut() {
-                                ed.plain_confirmed = true;
+                                ed.form.confirm_plain();
                             }
                             cx.notify();
                         })),
@@ -1125,6 +1149,12 @@ impl Render for VariablesView {
         }
         if !self.pending.is_empty() {
             let n = self.pending.len();
+            let blocked = self.save_blocked(&s, cx);
+            if let Some(why) = &blocked
+                && !self.saving
+            {
+                body = body.child(div().text_sm().text_color(muted).child(why.clone()));
+            }
             body = body.child(
                 h_flex()
                     .gap_2()
@@ -1135,7 +1165,7 @@ impl Render for VariablesView {
                     ))
                     .child(
                         style::primary("var-save", "Save", ButtonSize::Small)
-                            .disabled(self.saving)
+                            .disabled(self.saving || blocked.is_some())
                             .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
                     )
                     .child(

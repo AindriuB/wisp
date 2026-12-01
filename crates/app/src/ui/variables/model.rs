@@ -415,7 +415,15 @@ impl Edit {
         if self.secret {
             self.place = Place::Environment;
         }
+        if self.rename_from.as_deref() == Some(self.name.as_str()) {
+            self.rename_from = None;
+        }
         self
+    }
+
+    /// The name this edit is pending under: the original name of a renamed variable.
+    pub fn key(&self) -> &str {
+        self.rename_from.as_deref().unwrap_or(&self.name)
     }
 
     pub fn validate(&self, has_env: bool) -> Result<(), &'static str> {
@@ -427,6 +435,11 @@ impl Edit {
         }
         if !has_env && (self.secret || self.place == Place::Environment) {
             return Err("Select an environment first");
+        }
+        if self.rename_from.is_some()
+            && (self.secret || self.delete || self.place != Place::Request)
+        {
+            return Err(RENAME_NOTE);
         }
         Ok(())
     }
@@ -497,7 +510,11 @@ pub fn plan(edit: &Edit, ex: &Existing) -> Vec<Op> {
     if edit.delete && edit.place == Place::Request && !edit.secret {
         return vec![Op::RemoveRequestVar { name }];
     }
-    if let Some(from) = edit.rename_from.clone().filter(|f| *f != name) {
+    if let Some(from) = edit
+        .rename_from
+        .clone()
+        .filter(|_| edit.place == Place::Request && !edit.secret && !edit.delete)
+    {
         return vec![
             Op::RenameRequestVar {
                 from,
@@ -699,19 +716,97 @@ pub fn touches_env(edit: &Edit) -> bool {
     edit.secret || (edit.delete && edit.place != Place::Request) || edit.place == Place::Environment
 }
 
-/// Why Save cannot run now, if it cannot. Environment writes need the environment the edits were
-/// made against to be active and loaded: a loading or switched environment is a partial snapshot,
-/// and writing it would drop every value it does not hold.
+/// Why a renamed variable cannot be secret or live elsewhere.
+pub const RENAME_NOTE: &str =
+    "A renamed variable stays in this request: save the rename first, then change where it lives";
+
+/// What a set of pending edits was made against: the tab, its collection, its folder chain and
+/// the environment. Save writes only here.
+#[derive(Debug, Clone)]
+pub struct Target {
+    /// The tab's entity id; `None` with no tab.
+    pub tab: Option<u64>,
+    /// The tab's title when the edits were made, for notes.
+    pub title: String,
+    pub root: PathBuf,
+    pub env: Option<String>,
+    /// Absolute directories, as `Place::Folder` indexes them.
+    pub folders: Vec<PathBuf>,
+}
+
+impl Target {
+    /// True when `now` is the same place: an edit made for one is right for the other.
+    pub fn matches(&self, now: &Target) -> bool {
+        self.tab == now.tab
+            && self.root == now.root
+            && self.env == now.env
+            && self.folders == now.folders
+    }
+
+    fn name(&self) -> &str {
+        if self.title.is_empty() {
+            "another request"
+        } else {
+            &self.title
+        }
+    }
+
+    /// Why an edit for `now` cannot join edits made for `self`, if it cannot.
+    pub fn apply_block(&self, now: &Target) -> Option<String> {
+        (!self.matches(now)).then(|| {
+            format!(
+                "The unsaved changes are for {} in {}: save or discard them first",
+                self.name(),
+                self.env.as_deref().unwrap_or("no environment")
+            )
+        })
+    }
+}
+
+impl Snapshot {
+    /// The target an edit made now would be bound to.
+    pub fn target(&self, tab: Option<u64>) -> Target {
+        Target {
+            tab,
+            title: self.title.clone(),
+            root: self.root.clone(),
+            env: self.env.as_ref().map(|e| e.name.clone()),
+            folders: self.folders.iter().map(|f| f.dir.clone()).collect(),
+        }
+    }
+}
+
+/// Why Save cannot run now, if it cannot. Edits are written only to the place they were made
+/// for, and only while that request is in front: a folder index or an environment means nothing
+/// for another request. Environment writes also need the environment loaded: a loading
+/// environment is a partial snapshot, and writing it would drop every value it does not hold.
 pub fn save_block(
     edits: &[Edit],
-    edit_env: Option<&str>,
-    active_env: Option<&str>,
+    target: &Target,
+    now: &Target,
+    tab_open: bool,
     loaded: bool,
 ) -> Option<String> {
+    let name = target.name();
+    if !tab_open {
+        return Some(format!(
+            "{name} was closed: these changes cannot be saved, discard them"
+        ));
+    }
+    if target.tab != now.tab {
+        return Some(format!(
+            "These changes are for {name}: bring it to the front to save them, or discard them"
+        ));
+    }
+    if target.root != now.root || target.folders != now.folders {
+        return Some(format!(
+            "{name} moved since these changes were made: discard them and make them again"
+        ));
+    }
     if !edits.iter().any(touches_env) {
         return None;
     }
-    match (edit_env, active_env) {
+    match (target.env.as_deref(), now.env.as_deref()) {
         (Some(want), Some(now)) if want != now => Some(format!(
             "These edits are for {want}: switch back to {want} to save them, or discard them"
         )),
@@ -720,9 +815,144 @@ pub fn save_block(
         )),
         _ if !loaded => Some(format!(
             "{} is still loading: save again in a moment",
-            active_env.unwrap_or("The environment")
+            now.env.as_deref().unwrap_or("The environment")
         )),
         _ => None,
+    }
+}
+
+/// The pending edit for `name`, found by its original or its new name.
+pub fn find_pending<'a>(pending: &'a [Edit], name: &str) -> Option<&'a Edit> {
+    pending.iter().find(|e| e.key() == name || e.name == name)
+}
+
+/// Add `edit`, replacing any pending edit for the same original name.
+pub fn merge_pending(pending: &mut Vec<Edit>, edit: Edit) {
+    pending.retain(|e| e.key() != edit.key());
+    pending.push(edit);
+}
+
+/// The edit panel's choices. Every change goes through [`Form::settle`], the one rule that
+/// decides what may be checked, so the panel can never hold a combination Save would misplace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Form {
+    pub secret: bool,
+    pub place: Place,
+    pub plain_confirmed: bool,
+    pub was_secret: bool,
+    pub existing: Existing,
+    /// The saved winner lives in a folder or the collection.
+    pub shared: bool,
+    /// Renaming this request variable.
+    pub rename_from: Option<String>,
+    /// Why Secret cannot be checked, if it cannot. Derived by `settle`.
+    pub secret_lock: Option<&'static str>,
+}
+
+impl Form {
+    /// The panel for a name whose saved winner comes from `winner`.
+    pub fn open(
+        secret: bool,
+        place: Place,
+        was_secret: bool,
+        existing: Existing,
+        winner: Option<&VarSource>,
+        rename_from: Option<String>,
+    ) -> Self {
+        let f = Self {
+            secret,
+            place,
+            plain_confirmed: false,
+            was_secret,
+            existing,
+            shared: secret_lock(winner).is_some(),
+            rename_from,
+            secret_lock: None,
+        };
+        f.clone().settle(&f)
+    }
+
+    /// The rule, rerun on every change: the lock comes from the saved winner, a rename locks
+    /// Secret off and the place to the request, a secret lives in the environment, and any
+    /// change of Secret or place asks for the plain-text confirmation again.
+    pub fn settle(mut self, prev: &Form) -> Self {
+        let renaming = self.rename_from.is_some();
+        self.secret_lock = if renaming {
+            Some(RENAME_NOTE)
+        } else if self.shared {
+            Some(SHARED_SECRET_NOTE)
+        } else {
+            None
+        };
+        if self.secret_lock.is_some() {
+            self.secret = false;
+        }
+        if renaming {
+            self.place = Place::Request;
+        } else if self.secret {
+            self.place = Place::Environment;
+        }
+        if self.secret != prev.secret || self.place != prev.place {
+            self.plain_confirmed = false;
+        }
+        self
+    }
+
+    fn change(&mut self, f: impl FnOnce(&mut Form)) {
+        let mut next = self.clone();
+        f(&mut next);
+        *self = next.settle(self);
+    }
+
+    pub fn set_secret(&mut self, on: bool) {
+        self.change(|f| f.secret = on);
+    }
+
+    pub fn set_place(&mut self, place: Place) {
+        self.change(|f| f.place = place);
+    }
+
+    pub fn rename(&mut self, from: Option<String>) {
+        self.change(|f| f.rename_from = from);
+    }
+
+    pub fn confirm_plain(&mut self) {
+        self.plain_confirmed = true;
+    }
+
+    /// The pending edit for the panel as it stands, or why there is none.
+    pub fn edit(
+        &self,
+        name: String,
+        value: SecretValue,
+        delete: bool,
+        has_env: bool,
+    ) -> Result<Edit, &'static str> {
+        if !delete && needs_plain_confirm(self.was_secret, self.secret, self.plain_confirmed) {
+            return Err("Confirm writing the value in plain text first");
+        }
+        if let Some(why) = self.secret_lock.filter(|_| self.secret) {
+            return Err(why);
+        }
+        let edit = Edit {
+            name,
+            value,
+            secret: if delete {
+                self.place != Place::Request && self.existing.env_secret
+            } else {
+                self.secret
+            },
+            place: match (delete, self.place) {
+                (true, Place::Request) => Place::Request,
+                (true, _) => Place::Environment,
+                (false, p) => p,
+            },
+            delete,
+            rename_from: self.rename_from.clone(),
+        }
+        .normalised();
+        edit.validate(has_env)?;
+        Ok(edit)
     }
 }
 
@@ -1106,5 +1336,211 @@ mod tests {
         let e = edit(true, Place::Environment);
         let ops = plan(&e, &Existing::default());
         assert!(!format!("{e:?}{ops:?}").contains(SECRET));
+    }
+
+    // ---- review round 2: the save path ----
+
+    fn target(tab: u64, env: &str, folders: &[&str]) -> Target {
+        Target {
+            tab: Some(tab),
+            title: "Get user".into(),
+            root: PathBuf::from("/c"),
+            env: Some(env.into()),
+            folders: folders
+                .iter()
+                .map(|f| PathBuf::from("/c").join(f))
+                .collect(),
+        }
+    }
+
+    /// f-dwt0: edits are saved only to the request, folders and environment they were made for.
+    #[test]
+    fn save_is_blocked_unless_the_target_is_in_front() {
+        let folder = vec![edit(false, Place::Folder(0))];
+        let t = target(1, "dev", &["api"]);
+        assert_eq!(save_block(&folder, &t, &t.clone(), true, true), None);
+        let other_tab = target(2, "dev", &["billing"]);
+        let m = save_block(&folder, &t, &other_tab, true, true).unwrap();
+        assert!(m.contains("Get user") && m.contains("front"), "{m}");
+        // Same tab, but its folder chain changed (the request moved).
+        let moved = target(1, "dev", &["billing"]);
+        assert!(save_block(&folder, &t, &moved, true, true).is_some());
+        // Same tab, another collection.
+        let mut other_root = t.clone();
+        other_root.root = PathBuf::from("/d");
+        assert!(save_block(&folder, &t, &other_root, true, true).is_some());
+        // f-btzg: a closed tab can never be saved to.
+        let m = save_block(&folder, &t, &t.clone(), false, true).unwrap();
+        assert!(m.contains("closed"), "{m}");
+        // Environment edits also need the same environment, loaded.
+        let env = vec![edit(false, Place::Environment)];
+        assert!(save_block(&env, &t, &target(1, "prod", &["api"]), true, true).is_some());
+        assert!(save_block(&env, &t, &t.clone(), true, false).is_some());
+        assert_eq!(save_block(&env, &t, &t.clone(), true, true), None);
+        // A folder edit does not wait for the environment.
+        assert_eq!(save_block(&folder, &t, &t.clone(), true, false), None);
+        // Apply refuses to mix targets.
+        assert!(t.apply_block(&other_tab).is_some());
+        assert!(t.apply_block(&target(1, "prod", &["api"])).is_some());
+        assert_eq!(t.apply_block(&t.clone()), None);
+    }
+
+    fn form(winner: Option<VarSource>) -> Form {
+        Form::open(
+            false,
+            Place::Request,
+            false,
+            Existing {
+                request_var: true,
+                ..Existing::default()
+            },
+            winner.as_ref(),
+            None,
+        )
+    }
+
+    /// f-n8nj: a rename locks Secret off and the place to the request; nothing can make a
+    /// renamed variable secret.
+    #[test]
+    fn a_rename_cannot_be_secret() {
+        let mut f = form(Some(VarSource::Request));
+        f.set_secret(true);
+        assert!(f.secret, "a request variable can be made secret");
+        f.rename(Some("api_token".into()));
+        assert!(!f.secret);
+        assert_eq!(f.place, Place::Request);
+        assert_eq!(f.secret_lock, Some(RENAME_NOTE));
+        f.set_secret(true);
+        f.set_place(Place::Environment);
+        assert!(!f.secret);
+        assert_eq!(f.place, Place::Request);
+        let e = f
+            .edit("tok2".into(), SecretValue::new(SECRET), false, true)
+            .unwrap();
+        assert_eq!(
+            plan(&e, &Existing::default()),
+            vec![
+                Op::RenameRequestVar {
+                    from: "api_token".into(),
+                    to: "tok2".into()
+                },
+                Op::SetRequestVar {
+                    name: "tok2".into(),
+                    value: SECRET.into()
+                },
+            ]
+        );
+        // An edit built some other way is refused, and plan never renames it.
+        let bad = Edit {
+            name: "tok2".into(),
+            value: SecretValue::new(SECRET),
+            secret: true,
+            place: Place::Environment,
+            delete: false,
+            rename_from: Some("api_token".into()),
+        };
+        assert_eq!(bad.validate(true), Err(RENAME_NOTE));
+        assert!(
+            plan(&bad, &Existing::default())
+                .iter()
+                .all(|op| !matches!(op, Op::RenameRequestVar { .. } | Op::SetRequestVar { .. }))
+        );
+    }
+
+    /// f-8jtj and f-9yq6: the lock comes from the saved winner, and any change of Secret or
+    /// place asks for the plain-text confirmation again.
+    #[test]
+    fn the_form_rule_holds_on_every_change() {
+        let mut f = form(Some(VarSource::Folder(0)));
+        f.set_place(Place::Folder(0));
+        f.set_secret(true);
+        assert!(!f.secret);
+        assert_eq!(f.secret_lock, Some(SHARED_SECRET_NOTE));
+        let mut f = Form::open(
+            true,
+            Place::Environment,
+            true,
+            Existing::default(),
+            Some(&VarSource::Secret),
+            None,
+        );
+        f.set_secret(false);
+        assert!(
+            f.edit("k".into(), SecretValue::new(""), false, true)
+                .is_err()
+        );
+        f.confirm_plain();
+        assert!(f.plain_confirmed);
+        f.set_place(Place::Collection);
+        assert!(!f.plain_confirmed, "a new file needs a new confirmation");
+        assert!(
+            f.edit("k".into(), SecretValue::new(""), false, true)
+                .is_err()
+        );
+    }
+
+    fn run_on(request: &[Var], edits: &[Edit]) -> Vec<Var> {
+        let mut vars = request.to_vec();
+        for e in edits {
+            let ex = Existing {
+                request_var: vars.iter().any(|v| v.name == e.name),
+                ..Existing::default()
+            };
+            for op in plan(e, &ex) {
+                match op {
+                    Op::SetRequestVar { name, value } => set_var(&mut vars, &name, &value),
+                    Op::RemoveRequestVar { name } => remove_var(&mut vars, &name),
+                    Op::RenameRequestVar { from, to } => rename_var(&mut vars, &from, &to),
+                    _ => panic!("not a request op: {op:?}"),
+                }
+            }
+        }
+        vars
+    }
+
+    fn reedit(pending: &[Edit], opened: &str, value: &str) -> Edit {
+        let p = find_pending(pending, opened).expect("found by either name");
+        Edit {
+            name: p.name.clone(),
+            value: SecretValue::new(value),
+            secret: false,
+            place: Place::Request,
+            delete: false,
+            rename_from: p.rename_from.clone(),
+        }
+        .normalised()
+    }
+
+    /// I4: a rename a→b then an edit of b keeps the rename; an edit of a does not re-create a.
+    #[test]
+    fn a_rename_composes_with_later_edits() {
+        let request = [var("a", "1"), var("c", "3")];
+        let rename = Edit {
+            name: "b".into(),
+            value: SecretValue::new("1"),
+            secret: false,
+            place: Place::Request,
+            delete: false,
+            rename_from: Some("a".into()),
+        };
+        for opened in ["b", "a"] {
+            let mut pending = vec![rename.clone()];
+            let e = reedit(&pending, opened, "2");
+            merge_pending(&mut pending, e);
+            assert_eq!(pending.len(), 1, "opened {opened}");
+            assert_eq!(
+                run_on(&request, &pending),
+                vec![var("b", "2"), var("c", "3")],
+                "opened {opened}"
+            );
+        }
+        // Renaming back to the original name is a plain edit.
+        let back = Edit {
+            name: "a".into(),
+            ..rename.clone()
+        }
+        .normalised();
+        assert_eq!(back.rename_from, None);
+        assert_eq!(back.key(), "a");
     }
 }

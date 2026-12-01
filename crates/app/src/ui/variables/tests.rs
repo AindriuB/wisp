@@ -138,7 +138,7 @@ fn edit(name: &str, value: &str, secret: bool, place: Place) -> Edit {
 
 fn save(v: &Entity<VariablesView>, edits: Vec<Edit>, cx: &mut VisualTestContext) {
     v.update(cx, |v, cx| {
-        v.pending = edits;
+        v.hold(edits, cx);
         v.save(cx);
     });
     cx.run_until_parked();
@@ -366,7 +366,7 @@ fn unchecking_secret_waits_for_the_plain_text_confirmation(cx: &mut TestAppConte
             v.message(),
             Some("Confirm writing the value in plain text first")
         );
-        v.editor.as_mut().unwrap().plain_confirmed = true;
+        v.editor.as_mut().unwrap().form.confirm_plain();
         v.apply_editor(false, window, cx);
         assert_eq!(v.pending().len(), 1);
     });
@@ -479,8 +479,7 @@ fn save_is_refused_while_the_environment_loads(cx: &mut TestAppContext) {
     let root = fx.root.clone();
     fx.ws.update(cx, |w, cx| w.reload_environment(&root, cx));
     v.update(cx, |v, cx| {
-        v.pending = vec![edit("second", "2", false, Place::Environment)];
-        v.pending_env = Some("file".into());
+        v.hold(vec![edit("second", "2", false, Place::Environment)], cx);
         v.save(cx);
         assert!(!v.saving, "nothing started");
         let m = v.message().unwrap_or_default().to_string();
@@ -588,10 +587,13 @@ fn edits_wait_while_a_save_runs(cx: &mut TestAppContext) {
     let fx = fixture(cx, "dev");
     let (v, cx) = &mut view(&fx, cx);
     v.update_in(cx, |v, window, cx| {
-        v.pending = vec![
-            edit("a", "1", false, Place::Collection),
-            edit("b", "2", false, Place::Collection),
-        ];
+        v.hold(
+            vec![
+                edit("a", "1", false, Place::Collection),
+                edit("b", "2", false, Place::Collection),
+            ],
+            cx,
+        );
         v.save(cx);
         assert!(v.saving);
         v.open_editor(Some("a".into()), window, cx);
@@ -739,4 +741,107 @@ fn credential_names_are_masked(cx: &mut TestAppContext) {
         assert_eq!(v.secret_input.read(cx).value().as_ref(), "abc123");
         assert_eq!(v.value_input.read(cx).value().as_ref(), "");
     });
+}
+
+// ---- review round 2: the save path ----
+
+/// f-dwt0: a folder edit made on one request is not saved while another request is in front,
+/// and lands in its own folder once its request is back.
+#[gpui::test]
+fn save_waits_for_the_request_the_edits_were_made_for(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    let (v, cx) = &mut view(&fx, cx);
+    v.update_in(cx, |v, window, cx| {
+        v.open_editor(Some("host".into()), window, cx);
+        assert_eq!(v.editor.as_ref().unwrap().place, Place::Folder(0));
+        v.value_input
+            .update(cx, |i, cx| i.set_value("moved-host", window, cx));
+        v.apply_editor(false, window, cx);
+        assert_eq!(v.pending().len(), 1);
+    });
+    let b = fx
+        .ws
+        .update(cx, |w, cx| w.new_scratch_tab("{{other}}".into(), cx));
+    let activate = |t: &Entity<RequestTab>, cx: &mut VisualTestContext| {
+        let t = t.clone();
+        fx.ws.update(cx, |w, cx| {
+            let ix = w.tabs().iter().position(|x| *x == t).unwrap();
+            w.activate_tab(ix, cx)
+        });
+        cx.run_until_parked();
+    };
+    activate(&b, cx);
+    v.update_in(cx, |v, window, cx| {
+        assert_eq!(v.tab(), Some(&b));
+        v.save(cx);
+        assert!(!v.saving);
+        let m = v.message().unwrap_or_default().to_string();
+        assert!(m.contains("front"), "{m}");
+        // Apply refuses an edit for the request in front.
+        v.open_editor(None, window, cx);
+        v.name_input
+            .update(cx, |i, cx| i.set_value("other", window, cx));
+        v.set_place(Place::Request, cx);
+        v.apply_editor(false, window, cx);
+        assert_eq!(v.pending().len(), 1, "the edit for B was refused");
+    });
+    cx.run_until_parked();
+    assert!(!read(&fx, "api/folder.toml").contains("moved-host"));
+    activate(&fx.tab, cx);
+    v.update(cx, |v, cx| v.save(cx));
+    cx.run_until_parked();
+    assert!(read(&fx, "api/folder.toml").contains("moved-host"));
+    assert!(v.read_with(cx, |v, _| v.pending().is_empty()));
+}
+
+/// f-8jtj: a pending folder edit does not unlock Secret.
+#[gpui::test]
+fn a_pending_folder_edit_keeps_secret_locked(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    let (v, cx) = &mut view(&fx, cx);
+    v.update_in(cx, |v, window, cx| {
+        v.open_editor(Some("host".into()), window, cx);
+        v.value_input
+            .update(cx, |i, cx| i.set_value("h2", window, cx));
+        v.apply_editor(false, window, cx);
+        v.open_editor(Some("host".into()), window, cx);
+        assert_eq!(
+            v.editor.as_ref().unwrap().secret_lock,
+            Some(SHARED_SECRET_NOTE)
+        );
+        v.set_secret(true, window, cx);
+        assert!(!v.editor.as_ref().unwrap().secret);
+    });
+}
+
+/// f-n8nj and I4 in the view: a rename reopened under its new name carries on, and Secret stays
+/// off while renaming.
+#[gpui::test]
+fn a_reopened_rename_carries_on(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    let (v, cx) = &mut view(&fx, cx);
+    v.update_in(cx, |v, window, cx| {
+        v.request_action("region".into(), true, window, cx);
+        v.set_secret(true, window, cx);
+        assert!(!v.editor.as_ref().unwrap().secret);
+        v.name_input
+            .update(cx, |i, cx| i.set_value("zone", window, cx));
+        v.apply_editor(false, window, cx);
+        v.open_editor(Some("region".into()), window, cx);
+        assert_eq!(
+            v.editor.as_ref().unwrap().rename_from.as_deref(),
+            Some("region")
+        );
+        assert_eq!(v.name_input.read(cx).value().as_ref(), "zone");
+        v.value_input
+            .update(cx, |i, cx| i.set_value("us", window, cx));
+        v.apply_editor(false, window, cx);
+        assert_eq!(v.pending().len(), 1);
+        v.save(cx);
+    });
+    cx.run_until_parked();
+    let vars = fx.tab.read_with(cx, |t, _| t.draft.vars.clone());
+    assert!(vars.iter().any(|v| v.name == "zone" && v.value == "us"));
+    assert!(vars.iter().all(|v| v.name != "region"), "{vars:?}");
+    assert!(stored(&fx, "dev", "zone").is_none());
 }
