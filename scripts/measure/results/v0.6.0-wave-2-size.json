@@ -1,0 +1,41 @@
+{
+  "run": "https://github.com/AindriuB/wisp/actions/runs/46743870383",
+  "run_id": 46743870383,
+  "built_commit": "8af9246d950df6fa60f1a41f4953f01d28b68e66",
+  "conclusion": "success on every target",
+  "note": "measure.yml dispatched on main 8af9246 (0.6.0 wave 2: tasks 204, 205, 206, 207, 215 merged). GUI built alone and with the CLI are identical on every target. Size is a tracked goal, not a gate, in 0.6.0.",
+  "baseline": {
+    "v0_5_0": "scripts/measure/results/v0.5.0-wave-3-size.json (run 44929534630, commit 58d75d8)",
+    "v0_6_0_wave_1": "scripts/measure/results/v0.6.0-wave-1-size.json (run 46531339226, commit 91975e1)"
+  },
+  "task_flag_threshold_bytes": 250000,
+  "flagged_tasks": [],
+  "per_task_deltas": "not available: no measure run exists between merges of 204, 205, 206, 207 and 215, so only the combined wave-2 delta is recorded. The combined Windows GUI delta against wave 1 is 374,784 B across five merged tasks, which is over 250,000 B in total. No single task can be named from the run history; HISTORY should name the justification for the combined wave-2 growth (body rendering and highlighting 204 is the likeliest large contributor, unconfirmed). Per-task attribution would need a measure dispatch on each task branch.",
+  "cli_limit_bytes": 7340032,
+  "targets": {
+    "aarch64-apple-darwin": {
+      "gui_bytes": 12398240, "cli_bytes": 3667424,
+      "baseline_0_5_0_gui_bytes": 12067072, "gui_delta_vs_0_5_0_bytes": 331168,
+      "baseline_0_5_0_cli_bytes": 3667424, "cli_delta_vs_0_5_0_bytes": 0,
+      "wave_1_gui_bytes": 12083616, "gui_delta_vs_wave_1_bytes": 314624,
+      "wave_1_cli_bytes": 3667424, "cli_delta_vs_wave_1_bytes": 0,
+      "cli_limit_bytes": 7340032, "cli_headroom_bytes": 3672608
+    },
+    "x86_64-pc-windows-msvc": {
+      "gui_bytes": 16211968, "cli_bytes": 4346880,
+      "baseline_0_5_0_gui_bytes": 15823872, "gui_delta_vs_0_5_0_bytes": 388096,
+      "baseline_0_5_0_cli_bytes": 4346880, "cli_delta_vs_0_5_0_bytes": 0,
+      "wave_1_gui_bytes": 15837184, "gui_delta_vs_wave_1_bytes": 374784,
+      "wave_1_cli_bytes": 4346880, "cli_delta_vs_wave_1_bytes": 0,
+      "cli_limit_bytes": 7340032, "cli_headroom_bytes": 2993152
+    },
+    "x86_64-unknown-linux-gnu": {
+      "gui_bytes": 26930376, "cli_bytes": 6483064,
+      "baseline_0_5_0_gui_bytes": 26523592, "gui_delta_vs_0_5_0_bytes": 406784,
+      "baseline_0_5_0_cli_bytes": 6483064, "cli_delta_vs_0_5_0_bytes": 0,
+      "wave_1_gui_bytes": 26542536, "gui_delta_vs_wave_1_bytes": 387840,
+      "wave_1_cli_bytes": 6483064, "cli_delta_vs_wave_1_bytes": 0,
+      "cli_limit_bytes": 7340032, "cli_headroom_bytes": 856968
+    }
+  }
+}
