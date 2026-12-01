@@ -741,6 +741,44 @@ fn credential_names_are_masked(cx: &mut TestAppContext) {
         assert_eq!(v.secret_input.read(cx).value().as_ref(), "abc123");
         assert_eq!(v.value_input.read(cx).value().as_ref(), "");
     });
+    // f-br33: a pending plain value under a credential name is masked too, in the row and in
+    // the "show everything" row.
+    v.update(cx, |v, cx| {
+        v.hold(
+            vec![
+                edit("api_token", "pend-req-9", false, Place::Request),
+                edit("token", "pend-env-9", false, Place::Environment),
+            ],
+            cx,
+        )
+    });
+    let (used, unused) = v.read_with(cx, |v, cx| v.rows(cx));
+    let tok = used.iter().find(|r| r.name == "api_token").unwrap();
+    assert!(tok.unsaved);
+    assert_eq!(tok.value, MASK);
+    let all = v.read_with(cx, |v, cx| v.everything_rows(cx));
+    let db = all.iter().find(|r| r.name == "token").unwrap();
+    assert!(db.unsaved);
+    assert_eq!(db.value, MASK);
+    let text = format!("{used:?}{unused:?}{all:?}");
+    assert!(!text.contains("pend-req-9") && !text.contains("pend-env-9"));
+}
+
+/// f-gh5p: renaming a variable with a pending Secret edit keeps the typed value.
+#[gpui::test]
+fn a_rename_after_a_pending_secret_keeps_the_value(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    let (v, cx) = &mut view(&fx, cx);
+    v.update_in(cx, |v, window, cx| {
+        v.open_editor(Some("region".into()), window, cx);
+        v.set_secret(true, window, cx);
+        v.apply_editor(false, window, cx);
+        v.request_action("region".into(), true, window, cx);
+        let ed = v.editor.as_ref().unwrap();
+        assert!(!ed.secret && !ed.masked());
+        assert_eq!(v.value_input.read(cx).value().as_ref(), "eu");
+        assert_eq!(v.secret_input.read(cx).value().as_ref(), "");
+    });
 }
 
 // ---- review round 2: the save path ----

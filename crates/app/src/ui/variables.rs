@@ -357,7 +357,7 @@ impl VariablesView {
             r.secret = e.secret;
             r.value = if e.delete {
                 "(removed)".into()
-            } else if e.secret {
+            } else if e.secret || masked_name(&r.name) || masked_name(&e.name) {
                 MASK.into()
             } else {
                 e.value.expose().to_string()
@@ -505,11 +505,19 @@ impl VariablesView {
         if ed.secret {
             ed.more = false;
         }
-        if was_masked == ed.masked() {
-            cx.notify();
+        self.carry_value(was_masked, window, cx);
+        cx.notify();
+    }
+
+    /// Move the typed value between the plain and masked inputs when the panel's masking changed.
+    fn carry_value(&mut self, was_masked: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(now) = self.editor.as_ref().map(EditorState::masked) else {
+            return;
+        };
+        if was_masked == now {
             return;
         }
-        let (from, to) = if on {
+        let (from, to) = if now {
             (&self.value_input, &self.secret_input)
         } else {
             (&self.secret_input, &self.value_input)
@@ -517,7 +525,6 @@ impl VariablesView {
         let v = from.read(cx).value().to_string();
         from.update(cx, |i, cx| i.set_value("", window, cx));
         to.update(cx, |i, cx| i.set_value(v, window, cx));
-        cx.notify();
     }
 
     pub fn set_place(&mut self, place: Place, cx: &mut Context<Self>) {
@@ -593,8 +600,10 @@ impl VariablesView {
         if rename {
             // A pending rename is already open renaming; keep the new name it holds.
             if ed.rename_from.is_none() {
+                let was_masked = ed.masked();
                 ed.name = None;
                 ed.form.rename(Some(name.clone()));
+                self.carry_value(was_masked, window, cx);
                 self.name_input
                     .update(cx, |i, cx| i.set_value(name, window, cx));
             }
