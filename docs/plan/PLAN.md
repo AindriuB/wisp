@@ -20,7 +20,7 @@ than no plan.
 
 ### v0.6.0 (spec agreed 2026-11-21)
 
-Spec: `docs/plan/specs/2026-11-21-wisp-0-6-0.md` (lean-up and polish: visual language, body rendering and highlighting, resolved-URL preview, one Variables view, menu bar, first-run state). The user accepted all recommendations for Q1-Q9, including keeping the resolver's variable precedence. Tasks 200-214 are planned in six waves (`docs/plan/tasks/`). Wave 1 is merged: 200 (design tokens and buttons, PR #172), 201 (GPUI spike, done: outcome in the spec), 202 (core variable listing, PR #173) and 203 (copy-as-curl core, PR #174), main at 343723e. Next is wave 2: 204 (body rendering and highlighting), 205 (resolved-URL preview and token cards), 206 (variables view) and 207 (sidebar and request subtabs); read the pre-wave fixes for 212 and 205 below first.
+Spec: `docs/plan/specs/2026-11-21-wisp-0-6-0.md` (lean-up and polish: visual language, body rendering and highlighting, resolved-URL preview, one Variables view, menu bar, first-run state). The user accepted all recommendations for Q1-Q9, including keeping the resolver's variable precedence. Tasks 200-214 are planned in six waves (`docs/plan/tasks/`). Wave 1 is merged: 200 (design tokens and buttons, PR #172), 201 (GPUI spike, done: outcome in the spec), 202 (core variable listing, PR #173) and 203 (copy-as-curl core, PR #174), main at 343723e. Wave 2: 206 (variables view, PR #182) and 215 (Variables save lifetime, PR #183) are merged, main at 3977131; 204, 205, 207 and 208 are recorded separately. Next: 204 (body rendering and highlighting), 205 (resolved-URL preview and token cards) and 207 (sidebar and request subtabs); read the pre-wave fixes for 212 and 205 below first.
 
 ### Fix before their waves start (from the PR #171 review)
 - [P3] 171-1: task 212 says `WISP_SCREEN` with 4 boards, but the spec's spike outcome says `WISP_SCENE` with 5 scenes. Align the task with the spec before 212 starts.
@@ -37,6 +37,14 @@ Task 199 (JSON assertion numbers compare by value, so `1` equals `1.0`; strings 
 
 ### Follow-ups from task 200 (design tokens and buttons; not scheduled)
 - [P3] 172-1: `parse_hex` accepts a leading `+` (`#+abcde`) instead of falling back to the default.
+
+### Follow-ups from tasks 206 and 215 (Variables view and save lifetime; not scheduled)
+- [P3] f-wy34: file-to-keychain variant of f-1xe3. Save is not blocked while a confirmed Move all to Keychain runs, and deleting the last file secret says Saved while the keychain copy stays.
+- [P3] 183-1: the empty-input guard at `model.rs:1048` refuses even when a plain request, folder or collection value wins and the panel shows it unmasked.
+- [P3] f-51tf: `mark()` shows a pending value whatever its place.
+- [P3] f-br65: the mixed-state test does not test `Store::of` (still open in rig).
+- [P3] Caveat: a clean tab closed with pending edits closes without a prompt (`root.rs:56-58`), and Save then refuses; collection close is the same.
+- [P3] Caveat: quit Discard during an in-flight save exits mid-run; the write order should leave a value in both places, untested.
 
 ### Follow-ups from task 202 (core variable listing; not scheduled)
 - [P3] 173-1: `list_vars` reports uses from stale path entries that `resolve` never expands (same as f-3cjh below).

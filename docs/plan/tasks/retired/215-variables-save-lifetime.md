@@ -82,3 +82,6 @@ when a tab or the view closes, and quitting must ask before pending edits go.
 - f-51tf (mark() shows a pending value whatever its place) and f-br65 (mixed-state test does not test `Store::of`): follow-ups.
 - Keying pending edits by layer (f-nq6w is settled as refuse), any change to the precedence rule, or any new persisted field.
 - root.rs, vault.rs and any other file outside Owns; a need for one stops the task.
+
+## Outcome
+Merged in PR #183 (merge 3977131, verified head 0abeeae, 1959 tests). One round after a design pass fixed f-1xe3, f-j9pj, f-ncnw, f-zgw8, f-23f8, f-nq6w (182-1) and f-j6sz: Save re-checks the store mode, store actions wait during a save, environment save is guarded to plain vars only, and quit asks about pending Variables edits. Carried to PLAN: f-wy34, 183-1, f-51tf, f-br65 and the two caveats (clean tab closed with pending edits; quit Discard during an in-flight save).
