@@ -1266,20 +1266,23 @@ impl Render for WorkspaceView {
                 let ws = self.workspace.clone();
                 let tab_entity = tabs[ix].clone();
                 // Stop mouse-down so pressing × does not activate the tab first.
+                let mut close_button = Button::new(("tab-close", ix))
+                    .tab_stop(false)
+                    .icon(IconName::Close)
+                    .ghost()
+                    .xsmall()
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        request_close_tab(&ws, &tab_entity, window, cx);
+                    });
+                // A dirty tab's suffix group carries its own tooltip; a second one on the
+                // button would win over it (gpui shows the last registered).
+                if !shell::show_unsaved_dot(dirty, false) {
+                    close_button = close_button.tooltip("Close tab");
+                }
                 let close = div()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        Button::new(("tab-close", ix))
-                            .tab_stop(false)
-                            .icon(IconName::Close)
-                            .ghost()
-                            .xsmall()
-                            .tooltip("Close tab")
-                            .on_click(move |_, window, cx| {
-                                cx.stop_propagation();
-                                request_close_tab(&ws, &tab_entity, window, cx);
-                            }),
-                    );
+                    .child(close_button);
                 let group = SharedString::from(format!("tab-{ix}"));
                 let suffix = if shell::show_unsaved_dot(dirty, false) {
                     // The dot stands in for the close button until the pointer is on it.
@@ -1294,8 +1297,9 @@ impl Render for WorkspaceView {
                                 .rounded(style::RADIUS_PILL)
                                 .bg(style::unsaved_dot_color(cx)),
                         );
-                    // The tooltip sits on the group, which stays under the pointer; the dot
-                    // hides on hover. The close button's own tooltip wins over it.
+                    // The tooltip sits on the group, which stays under the pointer while the
+                    // dot hides on hover. The close button has no tooltip of its own on a
+                    // dirty tab, so this one is the only one and shows on the whole group.
                     div()
                         .id(("tab-suffix", ix))
                         .group(group.clone())
