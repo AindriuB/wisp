@@ -11,6 +11,7 @@
 - crates/app/src/menu.rs (the Recent › submenu and the in-window menu placement only)
 - crates/app/src/settings.rs (one additive field, `recent_collections`)
 - crates/app/src/workspace.rs (insertions only)
+- crates/app/src/assets.rs (test module's `used!(...)` icon list only: add `Settings,` so `every_icon_variant_named_in_app_sources_resolves` covers `IconName::Settings`)
 
 ## Goal
 The window frame takes the board-1 layout: a top bar that gives the main commands
