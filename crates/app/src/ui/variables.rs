@@ -25,14 +25,14 @@ use wisp_storage::vault::SecretValue;
 
 use self::backend::{NEED_BIND, StoreBackend};
 use self::model::{
-    Edit, Existing, FolderSlot, MASK, Place, RULE_LINE, RowView, RunResult, SECRET_LABEL, Snapshot,
-    Store, everything, existing, needs_plain_confirm, place_choices, place_file, place_label,
-    plain_confirm, run_edits, split_rows, store_line,
+    Edit, Existing, FolderSlot, MASK, Op, Place, RULE_LINE, RowView, RunResult, SECRET_LABEL,
+    Snapshot, Store, everything, masked_name, needs_plain_confirm, place_choices, place_file,
+    place_label, plain_confirm, run_edits, save_block, secret_lock, split_rows, store_line,
 };
 use crate::actions::{CancelRequest, ShareKeychainSecrets};
 use crate::tab::{RequestTab, TabEvent};
 use crate::ui::style::{self, ButtonSize};
-use crate::vault::{self, EnvAction};
+use crate::vault::{self, EnvAction, EnvState};
 use crate::workspace::{Workspace, WorkspaceEvent, scope_path_for};
 
 /// The view's title: "Variables — <request name>".
@@ -61,6 +61,7 @@ pub fn snapshot(w: &Workspace, tab: Option<&Entity<RequestTab>>, cx: &App) -> Sn
             collection: CollectionDefaults::default(),
             env: None,
             store: Store::Other,
+            unresolved: Vec::new(),
         };
     };
     let root = c.tree.root.clone();
@@ -101,7 +102,24 @@ pub fn snapshot(w: &Workspace, tab: Option<&Entity<RequestTab>>, cx: &App) -> Sn
         collection: c.tree.defaults.clone(),
         env: c.active_env.clone(),
         store: Store::of(c.env_status.as_ref()),
+        unresolved: match (&c.active_env, &c.env_status) {
+            (Some(e), Some(st)) if st.env == e.name => match &st.state {
+                EnvState::Loaded { unresolved, .. } => unresolved.clone(),
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        },
     }
+}
+
+/// True when the collection's active environment is fully loaded, so a write can start from it.
+fn env_loaded(w: &Workspace) -> bool {
+    w.active_collection().is_some_and(|c| {
+        matches!(
+            (&c.active_env, &c.env_status),
+            (Some(e), Some(st)) if st.env == e.name && matches!(st.state, EnvState::Loaded { .. })
+        )
+    })
 }
 
 /// The open edit panel.
@@ -115,6 +133,22 @@ struct EditorState {
     more: bool,
     plain_confirmed: bool,
     existing: Existing,
+    /// Why Secret cannot be checked (a folder or collection variable), if it cannot.
+    secret_lock: Option<&'static str>,
+    /// Renaming this request variable: the name input holds the new name.
+    rename_from: Option<String>,
+}
+
+impl EditorState {
+    /// The name whose value the panel shows, for masking.
+    fn shown_name(&self) -> Option<&str> {
+        self.name.as_deref().or(self.rename_from.as_deref())
+    }
+
+    /// True when the value input is masked: a secret, or a credential name.
+    fn masked(&self) -> bool {
+        self.secret || self.shown_name().is_some_and(masked_name)
+    }
 }
 
 pub struct VariablesView {
@@ -128,12 +162,16 @@ pub struct VariablesView {
     store_menu: bool,
     editor: Option<EditorState>,
     pending: Vec<Edit>,
+    /// The environment and tab the pending edits were made against.
+    pending_env: Option<String>,
+    pending_tab: Option<Entity<RequestTab>>,
     message: Option<String>,
     saving: bool,
     name_input: Entity<InputState>,
     value_input: Entity<InputState>,
     secret_input: Entity<InputState>,
     _subs: Vec<Subscription>,
+    _tab_sub: Option<Subscription>,
 }
 
 impl EventEmitter<DismissEvent> for VariablesView {}
@@ -156,19 +194,27 @@ impl VariablesView {
                 .placeholder("Enter a new value")
                 .masked(true)
         });
-        let mut subs = vec![cx.subscribe(&workspace, |_, _, event, cx| {
-            if matches!(
-                event,
-                WorkspaceEvent::SecretsChanged
-                    | WorkspaceEvent::EnvironmentChanged
-                    | WorkspaceEvent::CollectionChanged
-            ) {
-                cx.notify();
-            }
-        })];
-        if let Some(t) = &tab {
-            subs.push(cx.subscribe(t, |_, _, _: &TabEvent, cx| cx.notify()));
-        }
+        let subs = vec![
+            cx.subscribe_in(&workspace, window, |this, ws, event, window, cx| {
+                if matches!(
+                    event,
+                    WorkspaceEvent::ActiveTabChanged
+                        | WorkspaceEvent::TabsChanged
+                        | WorkspaceEvent::CollectionChanged
+                ) {
+                    let active = ws.read(cx).active_tab();
+                    this.retarget(active, window, cx);
+                }
+                if matches!(
+                    event,
+                    WorkspaceEvent::SecretsChanged
+                        | WorkspaceEvent::EnvironmentChanged
+                        | WorkspaceEvent::CollectionChanged
+                ) {
+                    cx.notify();
+                }
+            }),
+        ];
         workspace.update(cx, |w, cx| w.probe_keychain(cx));
         let mut this = Self {
             workspace,
@@ -181,15 +227,49 @@ impl VariablesView {
             store_menu: false,
             editor: None,
             pending: Vec::new(),
+            pending_env: None,
+            pending_tab: None,
             message: None,
             saving: false,
             name_input,
             value_input,
             secret_input,
             _subs: subs,
+            _tab_sub: None,
         };
+        this.watch_tab(cx);
         this.select(select, window, cx);
         this
+    }
+
+    fn watch_tab(&mut self, cx: &mut Context<Self>) {
+        self._tab_sub = self
+            .tab
+            .as_ref()
+            .map(|t| cx.subscribe(t, |_, _, _: &TabEvent, cx| cx.notify()));
+    }
+
+    /// Follow the active tab: the view always shows the request in front. Pending edits stay
+    /// with the tab and environment they were made for.
+    pub fn retarget(
+        &mut self,
+        tab: Option<Entity<RequestTab>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tab == tab {
+            return;
+        }
+        self.tab = tab;
+        self.watch_tab(cx);
+        self.editor = None;
+        self.expanded.clear();
+        self.clear_inputs(window, cx);
+        cx.notify();
+    }
+
+    pub fn tab(&self) -> Option<&Entity<RequestTab>> {
+        self.tab.as_ref()
     }
 
     /// Preselect `name`: expand its row and open its edit panel.
@@ -286,7 +366,7 @@ impl VariablesView {
         let s = self.snapshot(cx);
         let ex = name
             .as_deref()
-            .map_or_else(Existing::default, |n| existing(s.env.as_ref(), n));
+            .map_or_else(Existing::default, |n| s.existing(n));
         let listing = s.listing();
         let winner = name
             .as_deref()
@@ -310,7 +390,10 @@ impl VariablesView {
                     VarSource::Collection => Place::Collection,
                     VarSource::Environment | VarSource::Secret => Place::Environment,
                 };
-                (w.secret, place, (!w.secret).then(|| w.raw.clone()))
+                // The winner's own layer decides: a plain value whose expansion used a secret is
+                // still plain.
+                let secret = w.source == VarSource::Secret;
+                (secret, place, (!secret).then(|| w.raw.clone()))
             }
             (None, None) if ex.env_secret => (true, Place::Environment, None),
             (None, None) => (
@@ -323,17 +406,11 @@ impl VariablesView {
                 None,
             ),
         };
-        if let Some(v) = plain {
-            self.value_input
-                .update(cx, |i, cx| i.set_value(v, window, cx));
-        }
-        if let Some(e) = pend.as_ref().filter(|e| e.secret) {
-            let v = e.value.expose().to_string();
-            self.secret_input
-                .update(cx, |i, cx| i.set_value(v, window, cx));
-        }
-        let was_secret = winner.as_ref().is_some_and(|w| w.secret) || ex.env_secret;
-        self.editor = Some(EditorState {
+        let was_secret = winner
+            .as_ref()
+            .is_some_and(|w| w.source == VarSource::Secret)
+            || ex.env_secret;
+        let ed = EditorState {
             more: matches!(place, Place::Folder(_) | Place::Collection),
             name,
             secret,
@@ -341,7 +418,26 @@ impl VariablesView {
             place,
             plain_confirmed: false,
             existing: ex,
-        });
+            secret_lock: if pend.is_some() {
+                None
+            } else {
+                secret_lock(winner.as_ref().map(|w| &w.source))
+            },
+            rename_from: None,
+        };
+        let value = match &pend {
+            Some(e) => Some(e.value.expose().to_string()),
+            None => plain,
+        };
+        if let Some(v) = value {
+            let input = if ed.masked() {
+                &self.secret_input
+            } else {
+                &self.value_input
+            };
+            input.update(cx, |i, cx| i.set_value(v, window, cx));
+        }
+        self.editor = Some(ed);
         self.message = None;
         cx.notify();
     }
@@ -351,14 +447,19 @@ impl VariablesView {
         let Some(ed) = self.editor.as_mut() else {
             return;
         };
-        if ed.secret == on {
+        if ed.secret == on || (on && ed.secret_lock.is_some()) {
             return;
         }
+        let was_masked = ed.masked();
         ed.secret = on;
         ed.plain_confirmed = false;
         if on {
             ed.place = Place::Environment;
             ed.more = false;
+        }
+        if was_masked == ed.masked() {
+            cx.notify();
+            return;
         }
         let (from, to) = if on {
             (&self.value_input, &self.secret_input)
@@ -391,13 +492,30 @@ impl VariablesView {
         let Some(ed) = self.editor.clone() else {
             return;
         };
-        let has_env = self.snapshot(cx).env.is_some();
+        if self.saving {
+            self.message = Some("Wait for the save to finish".into());
+            cx.notify();
+            return;
+        }
+        let snap = self.snapshot(cx);
+        let has_env = snap.env.is_some();
+        let env_name = snap.env.as_ref().map(|e| e.name.clone());
+        if !self.pending.is_empty()
+            && (self.pending_env != env_name || self.pending_tab != self.tab)
+        {
+            self.message = Some(
+                "Save or discard the unsaved changes made for the other request or environment first"
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
         if !delete && needs_plain_confirm(ed.was_secret, ed.secret, ed.plain_confirmed) {
             self.message = Some("Confirm writing the value in plain text first".into());
             cx.notify();
             return;
         }
-        let value = if ed.secret {
+        let value = if ed.masked() {
             SecretValue::new(self.secret_input.read(cx).value().to_string())
         } else {
             SecretValue::new(self.value_input.read(cx).value().to_string())
@@ -406,18 +524,27 @@ impl VariablesView {
             name: self.editor_name(&ed, cx),
             value,
             secret: if delete {
-                ed.existing.env_secret
+                ed.place != Place::Request && ed.existing.env_secret
             } else {
                 ed.secret
             },
-            place: if delete { Place::Environment } else { ed.place },
+            place: match (delete, ed.place) {
+                (true, Place::Request) => Place::Request,
+                (true, _) => Place::Environment,
+                (false, p) => p,
+            },
             delete,
+            rename_from: ed.rename_from.clone(),
         }
         .normalised();
         if let Err(e) = edit.validate(has_env) {
             self.message = Some(e.into());
             cx.notify();
             return;
+        }
+        if self.pending.is_empty() {
+            self.pending_env = env_name;
+            self.pending_tab = self.tab.clone();
         }
         self.pending.retain(|e| e.name != edit.name);
         self.pending.push(edit);
@@ -427,8 +554,37 @@ impl VariablesView {
         cx.notify();
     }
 
+    /// Remove (`rename: false`) or rename the request variable `name`. Rename opens the panel
+    /// with the name editable.
+    pub fn request_action(
+        &mut self,
+        name: String,
+        rename: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_editor(Some(name.clone()), window, cx);
+        let Some(ed) = self.editor.as_mut() else {
+            return;
+        };
+        ed.place = Place::Request;
+        ed.secret = false;
+        ed.secret_lock = None;
+        if rename {
+            ed.name = None;
+            ed.rename_from = Some(name.clone());
+            self.name_input
+                .update(cx, |i, cx| i.set_value(name, window, cx));
+            cx.notify();
+        } else {
+            self.apply_editor(true, window, cx);
+        }
+    }
+
     pub fn discard(&mut self, cx: &mut Context<Self>) {
         self.pending.clear();
+        self.pending_env = None;
+        self.pending_tab = None;
         self.message = None;
         cx.notify();
     }
@@ -440,13 +596,28 @@ impl VariablesView {
             return;
         }
         let s = self.snapshot(cx);
+        let loaded = env_loaded(self.workspace.read(cx));
+        let active = s.env.as_ref().map(|e| e.name.as_str());
+        if let Some(why) = save_block(&self.pending, self.pending_env.as_deref(), active, loaded) {
+            self.message = Some(why);
+            cx.notify();
+            return;
+        }
         let (data, stores) = self.workspace.read(cx).vault_handle();
         let edits = self.pending.clone();
         let env = s.env.clone();
         let root = s.root.clone();
+        // Request edits apply to the tab they were made for, whatever is in front now.
+        let tab = self.pending_tab.clone().or_else(|| self.tab.clone());
+        let request = tab
+            .as_ref()
+            .map(|t| t.read(cx).draft.vars.clone())
+            .unwrap_or_default();
+        let unresolved = s.unresolved.clone();
         let mut b = StoreBackend {
             root: s.root.clone(),
             env: s.env.clone(),
+            env_loaded: loaded,
             store: s.store,
             data,
             stores,
@@ -456,21 +627,24 @@ impl VariablesView {
                 .map(|f| (f.dir.clone(), f.defaults.clone()))
                 .collect(),
             collection: s.collection.clone(),
-            request_vars: Vec::new(),
+            request_ops: Vec::new(),
         };
         self.saving = true;
         self.message = Some("Saving…".into());
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let (result, request_vars) = cx
+            let sent = edits.clone();
+            let (result, request_ops) = cx
                 .background_executor()
                 .spawn(async move {
-                    let r = run_edits(&edits, env.as_ref(), &mut b);
-                    (r, b.request_vars)
+                    let r = run_edits(&edits, env.as_ref(), &request, &unresolved, &mut b);
+                    (r, b.request_ops)
                 })
                 .await;
-            this.update(cx, |v, cx| v.finish_save(root, result, request_vars, cx))
-                .ok();
+            this.update(cx, |v, cx| {
+                v.finish_save(root, tab, sent, result, request_ops, cx)
+            })
+            .ok();
         })
         .detach();
     }
@@ -478,34 +652,51 @@ impl VariablesView {
     fn finish_save(
         &mut self,
         root: PathBuf,
+        tab: Option<Entity<RequestTab>>,
+        sent: Vec<Edit>,
         result: RunResult,
-        request_vars: Vec<(String, String)>,
+        request_ops: Vec<Op>,
         cx: &mut Context<Self>,
     ) {
         self.saving = false;
-        if !request_vars.is_empty()
-            && let Some(tab) = &self.tab
+        if !request_ops.is_empty()
+            && let Some(tab) = &tab
         {
             tab.update(cx, |t, cx| {
                 t.edit(
                     |d| {
-                        for (n, v) in &request_vars {
-                            model::set_var(&mut d.vars, n, v);
+                        for op in &request_ops {
+                            match op {
+                                Op::SetRequestVar { name, value } => {
+                                    model::set_var(&mut d.vars, name, value)
+                                }
+                                Op::RemoveRequestVar { name } => {
+                                    model::remove_var(&mut d.vars, name)
+                                }
+                                Op::RenameRequestVar { from, to } => {
+                                    model::rename_var(&mut d.vars, from, to)
+                                }
+                                _ => {}
+                            }
                         }
                     },
                     cx,
                 )
             });
         }
-        let touched_env = self.pending[..result.saved]
-            .iter()
-            .any(|e| e.secret || e.delete || e.place == Place::Environment);
-        let touched_tree = self.pending[..result.saved]
+        let saved = &sent[..result.saved];
+        let touched_env = saved.iter().any(model::touches_env);
+        let touched_tree = saved
             .iter()
             .any(|e| matches!(e.place, Place::Folder(_) | Place::Collection) && !e.secret);
-        self.pending.drain(..result.saved);
+        // Drop exactly the edits that were written; anything else stays pending.
+        self.pending.retain(|e| !saved.contains(e));
+        if self.pending.is_empty() {
+            self.pending_env = None;
+            self.pending_tab = None;
+        }
         self.message = Some(match &result.error {
-            None if request_vars.is_empty() => "Saved".into(),
+            None if request_ops.is_empty() => "Saved".into(),
             None => "Saved; request variables are in the tab: save the request to keep them".into(),
             Some((name, e)) => format!("{name} was not saved: {e}"),
         });
@@ -663,7 +854,14 @@ impl VariablesView {
                 .child(Input::new(&self.name_input))
                 .into_any_element(),
         });
-        p = p.child(if ed.secret {
+        p = p.child(match &ed.name {
+            None if ed.rename_from.is_some() => div()
+                .w(px(240.))
+                .child(Input::new(&self.name_input))
+                .into_any_element(),
+            _ => div().into_any_element(),
+        });
+        p = p.child(if ed.masked() {
             Input::new(&self.secret_input)
         } else {
             Input::new(&self.value_input)
@@ -673,11 +871,15 @@ impl VariablesView {
             Checkbox::new("var-secret")
                 .label(SECRET_LABEL)
                 .checked(ed.secret)
+                .disabled(ed.secret_lock.is_some())
                 .on_click(move |checked, window, cx| {
                     let on = *checked;
                     view.update(cx, |this, cx| this.set_secret(on, window, cx));
                 }),
         );
+        if let Some(why) = ed.secret_lock {
+            p = p.child(div().text_sm().text_color(muted).child(why));
+        }
         let choices = place_choices(ed.secret, s.folders.len());
         let place_btn = |place: Place, ix: usize, cx: &mut Context<Self>| {
             let label = place_label(place, env, &folder_names);
@@ -746,8 +948,38 @@ impl VariablesView {
         }
         let mut buttons = h_flex().gap_2().child(
             style::primary("var-apply", "Apply", ButtonSize::Small)
+                .disabled(self.saving)
                 .on_click(cx.listener(|this, _, window, cx| this.apply_editor(false, window, cx))),
         );
+        if ed.existing.request_var
+            && ed.rename_from.is_none()
+            && let Some(n) = ed.name.clone()
+        {
+            {
+                let m = n.clone();
+                buttons = buttons
+                    .child(
+                        style::secondary("var-rename", "Rename", ButtonSize::Small)
+                            .disabled(self.saving)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.request_action(n.clone(), true, window, cx)
+                            })),
+                    )
+                    .child(
+                        style::destructive(
+                            "var-remove-request",
+                            "Remove from this request",
+                            ButtonSize::Small,
+                        )
+                        .disabled(self.saving)
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.request_action(m.clone(), false, window, cx)
+                            },
+                        )),
+                    );
+            }
+        }
         if ed.existing.env_var || ed.existing.env_secret {
             buttons = buttons.child(
                 style::destructive(

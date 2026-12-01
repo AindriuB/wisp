@@ -11,7 +11,7 @@ use wisp_storage::data_dir::DataDir;
 use wisp_storage::environment::save_environment_locked;
 use wisp_storage::vault::{SecretValue, VaultCtx};
 
-use super::model::{Backend, Store, remove_var, set_var};
+use super::model::{Backend, Op, Store, remove_var, set_var};
 use crate::vault::{self, EnvAction, OpEnv, Outcome, SharedStores};
 
 /// Everything the writes need, owned so it can move to a background task.
@@ -19,14 +19,17 @@ pub struct StoreBackend {
     pub root: PathBuf,
     /// The active environment as loaded. In keychain mode only its plain vars are saved.
     pub env: Option<Environment>,
+    /// True only when `env` is the active environment fully loaded. Anything else is a partial
+    /// snapshot, and saving it would drop the values it does not hold.
+    pub env_loaded: bool,
     pub store: Store,
     pub data: Option<DataDir>,
     pub stores: SharedStores,
     /// Absolute directory and defaults of each folder, as `Snapshot::folders`.
     pub folders: Vec<(PathBuf, FolderDefaults)>,
     pub collection: CollectionDefaults,
-    /// Request variables to apply to the tab draft, in order.
-    pub request_vars: Vec<(String, String)>,
+    /// Request-variable changes to apply to the tab draft, in order.
+    pub request_ops: Vec<Op>,
 }
 
 pub const NEED_BIND: &str =
@@ -40,7 +43,20 @@ fn not_writable(store: Store) -> String {
 }
 
 impl StoreBackend {
+    /// The environment, only when it is fully loaded.
+    fn loaded_env(&self) -> Result<&Environment, String> {
+        let env = self.env.as_ref().ok_or("Select an environment first")?;
+        if !self.env_loaded {
+            return Err(format!(
+                "{} is not loaded: nothing was written to it",
+                env.name
+            ));
+        }
+        Ok(env)
+    }
+
     fn env_mut(&mut self) -> Result<&mut Environment, String> {
+        self.loaded_env()?;
         self.env
             .as_mut()
             .ok_or_else(|| "Select an environment first".to_string())
@@ -55,7 +71,7 @@ impl StoreBackend {
 
     /// Save the environment's file(s). Keychain mode never passes a secret to the file writer.
     fn save_env(&self) -> Result<(), String> {
-        let env = self.env.as_ref().ok_or("Select an environment first")?;
+        let env = self.loaded_env()?;
         let ctx = self.ctx()?;
         let to_save = if self.store == Store::File {
             env.clone()
@@ -71,7 +87,7 @@ impl StoreBackend {
     }
 
     fn run_vault(&self, action: &EnvAction) -> Result<(), String> {
-        let env = self.env.as_ref().ok_or("Select an environment first")?;
+        let env = self.loaded_env()?;
         let outcome = vault::run(
             action,
             &OpEnv {
@@ -147,8 +163,25 @@ impl Backend for StoreBackend {
     }
 
     fn set_request_var(&mut self, name: &str, value: &str) -> Result<(), String> {
-        self.request_vars
-            .push((name.to_string(), value.to_string()));
+        self.request_ops.push(Op::SetRequestVar {
+            name: name.to_string(),
+            value: value.to_string(),
+        });
+        Ok(())
+    }
+
+    fn remove_request_var(&mut self, name: &str) -> Result<(), String> {
+        self.request_ops.push(Op::RemoveRequestVar {
+            name: name.to_string(),
+        });
+        Ok(())
+    }
+
+    fn rename_request_var(&mut self, from: &str, to: &str) -> Result<(), String> {
+        self.request_ops.push(Op::RenameRequestVar {
+            from: from.to_string(),
+            to: to.to_string(),
+        });
         Ok(())
     }
 }

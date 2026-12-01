@@ -10,7 +10,7 @@ use wisp_storage::collection::CollectionId;
 use wisp_storage::data_dir::DataDir;
 use wisp_storage::vault::{MemoryStore, SecretStore, SecretValue, bind, secret_account};
 
-use super::model::{Backend, Edit, Place, RULE_LINE, run_edits};
+use super::model::{Backend, Edit, Place, RULE_LINE, SHARED_SECRET_NOTE, run_edits};
 use super::*;
 use crate::settings::Settings;
 use crate::tab::RequestTab;
@@ -45,7 +45,9 @@ fn fixture(cx: &mut TestAppContext, env: &str) -> Fx {
     let root = dir.path().join("coll");
     write(
         root.join("collection.toml"),
-        &format!("format = 1\nid = \"{ID}\"\n[vars]\nhost = \"coll-host\"\nspare = \"x\"\n"),
+        &format!(
+            "format = 1\nid = \"{ID}\"\n[vars]\nhost = \"coll-host\"\nspare = \"x\"\napi_token = \"coll-tok\"\n"
+        ),
     );
     write(
         root.join("api/folder.toml"),
@@ -53,7 +55,7 @@ fn fixture(cx: &mut TestAppContext, env: &str) -> Fx {
     );
     write(
         root.join("environments/dev.toml"),
-        "secrets = \"keychain\"\nsecret_names = [\"token\"]\n[vars]\nhost = \"env-host\"\nplain = \"p\"\n",
+        "secrets = \"keychain\"\nsecret_names = [\"token\", \"ghost\"]\n[vars]\nhost = \"env-host\"\nplain = \"p\"\n",
     );
     write(
         root.join("environments/file.toml"),
@@ -91,11 +93,18 @@ fn fixture(cx: &mut TestAppContext, env: &str) -> Fx {
     tab.update(cx, |t, cx| {
         t.edit(
             |d| {
-                d.url = "{{host}}/{{token}}/{{fkey}}/{{nope}}/{{region}}".into();
-                d.vars = vec![Var {
-                    name: "region".into(),
-                    value: "eu".into(),
-                }];
+                d.url =
+                    "{{host}}/{{token}}/{{fkey}}/{{nope}}/{{region}}/{{ghost}}/{{greet}}/{{api_token}}"
+                        .into();
+                let var = |n: &str, v: &str| Var {
+                    name: n.into(),
+                    value: v.into(),
+                };
+                d.vars = vec![
+                    var("region", "eu"),
+                    var("greet", "Hi {{token}}"),
+                    var("api_token", "abc123"),
+                ];
             },
             cx,
         )
@@ -123,6 +132,7 @@ fn edit(name: &str, value: &str, secret: bool, place: Place) -> Edit {
         secret,
         place,
         delete: false,
+        rename_from: None,
     }
 }
 
@@ -299,14 +309,15 @@ fn a_secret_without_keychain_binding_stops_and_keeps_the_plain_value(cx: &mut Te
         let mut b = StoreBackend {
             root: s.root.clone(),
             env: s.env.clone(),
+            env_loaded: true,
             store: s.store,
             data: Some(DataDir::at(other.path().join("data"))),
             stores: fx.store.clone(),
             folders: Vec::new(),
             collection: s.collection.clone(),
-            request_vars: Vec::new(),
+            request_ops: Vec::new(),
         };
-        let r = run_edits(&v.pending, s.env.as_ref(), &mut b);
+        let r = run_edits(&v.pending, s.env.as_ref(), &[], &[], &mut b);
         assert_eq!(r.saved, 0);
         assert!(r.error.is_some());
     });
@@ -386,6 +397,12 @@ impl Backend for Log {
     fn set_request_var(&mut self, n: &str, _: &str) -> Result<(), String> {
         self.hit(format!("set_request_var {n}"))
     }
+    fn remove_request_var(&mut self, n: &str) -> Result<(), String> {
+        self.hit(format!("remove_request_var {n}"))
+    }
+    fn rename_request_var(&mut self, f: &str, t: &str) -> Result<(), String> {
+        self.hit(format!("rename_request_var {f} {t}"))
+    }
 }
 
 impl Log {
@@ -403,7 +420,7 @@ fn run_edits_plans_each_edit_against_the_state_the_earlier_ones_left() {
         edit("k", "v", false, Place::Environment),
         edit("k", "s", true, Place::Environment),
     ];
-    let r = run_edits(&edits, None, &mut log);
+    let r = run_edits(&edits, None, &[], &[], &mut log);
     assert_eq!(r.saved, 2);
     assert_eq!(log.0, ["set_env_var k", "set_secret k", "remove_env_var k"]);
 }
@@ -416,7 +433,7 @@ fn run_edits_stops_at_the_first_failure() {
         edit("b", "2", false, Place::Folder(0)),
         edit("c", "3", false, Place::Request),
     ];
-    let r = run_edits(&edits, None, &mut log);
+    let r = run_edits(&edits, None, &[], &[], &mut log);
     assert_eq!(r.saved, 1);
     assert_eq!(r.error, Some(("b".into(), "boom".into())));
     assert_eq!(log.0.len(), 2, "c never ran");
@@ -445,4 +462,281 @@ fn no_tracing_call_in_the_owned_files_logs_a_value() {
             );
         }
     }
+}
+
+// ---- review round 1 ----
+
+fn read(fx: &Fx, p: &str) -> String {
+    std::fs::read_to_string(fx.root.join(p)).unwrap()
+}
+
+/// f-jf4z input A: a second Save while the file-mode environment reloads must not write a
+/// partial environment (it would empty file.secrets.toml).
+#[gpui::test]
+fn save_is_refused_while_the_environment_loads(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "file");
+    let (v, cx) = &mut view(&fx, cx);
+    let root = fx.root.clone();
+    fx.ws.update(cx, |w, cx| w.reload_environment(&root, cx));
+    v.update(cx, |v, cx| {
+        v.pending = vec![edit("second", "2", false, Place::Environment)];
+        v.pending_env = Some("file".into());
+        v.save(cx);
+        assert!(!v.saving, "nothing started");
+        let m = v.message().unwrap_or_default().to_string();
+        assert!(m.contains("still loading"), "{m}");
+        assert_eq!(v.pending().len(), 1, "the edit stays pending");
+    });
+    cx.run_until_parked();
+    assert!(read(&fx, "environments/file.secrets.toml").contains(SENTINEL));
+    assert!(!read(&fx, "environments/file.toml").contains("second"));
+    // Once loaded, the same Save goes through and keeps the secrets file.
+    save(v, vec![edit("second", "2", false, Place::Environment)], cx);
+    assert!(read(&fx, "environments/file.toml").contains("second"));
+    assert!(read(&fx, "environments/file.secrets.toml").contains(SENTINEL));
+}
+
+/// f-jf4z input B: an edit made for dev must not land in another environment after a switch.
+#[gpui::test]
+fn save_is_refused_after_switching_environment(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    let (v, cx) = &mut view(&fx, cx);
+    v.update_in(cx, |v, window, cx| {
+        v.open_editor(Some("host".into()), window, cx);
+        v.set_place(Place::Environment, cx);
+        v.apply_editor(false, window, cx);
+    });
+    let before = read(&fx, "environments/file.toml");
+    fx.ws
+        .update(cx, |w, cx| w.set_environment(Some("file"), cx).unwrap());
+    // Mid-switch: an empty placeholder environment, still loading.
+    v.update(cx, |v, cx| {
+        v.save(cx);
+        assert!(!v.saving);
+    });
+    cx.run_until_parked();
+    // Loaded, but not the environment the edit was made for.
+    v.update(cx, |v, cx| {
+        v.save(cx);
+        assert!(!v.saving);
+        assert!(v.message().unwrap_or_default().contains("for dev"));
+    });
+    cx.run_until_parked();
+    assert_eq!(read(&fx, "environments/file.toml"), before);
+}
+
+/// f-jf4z: the backend itself never writes an environment that is not loaded.
+#[gpui::test]
+fn the_backend_refuses_an_environment_that_is_not_loaded(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "file");
+    let (v, cx) = &mut view(&fx, cx);
+    let before = read(&fx, "environments/file.toml");
+    v.update(cx, |v, cx| {
+        let s = v.snapshot(cx);
+        let (data, stores) = v.workspace.read(cx).vault_handle();
+        let mut b = StoreBackend {
+            root: s.root.clone(),
+            env: s.env.clone(),
+            env_loaded: false,
+            store: s.store,
+            data,
+            stores,
+            folders: Vec::new(),
+            collection: s.collection.clone(),
+            request_ops: Vec::new(),
+        };
+        let r = run_edits(
+            &[edit("x", "1", false, Place::Environment)],
+            s.env.as_ref(),
+            &[],
+            &[],
+            &mut b,
+        );
+        assert_eq!(r.saved, 0);
+    });
+    assert_eq!(read(&fx, "environments/file.toml"), before);
+}
+
+/// f-d7hy: a listed secret with no stored value is a secret, not a plain variable.
+#[gpui::test]
+fn an_unresolved_secret_stays_a_secret(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    let (v, cx) = &mut view(&fx, cx);
+    let (used, _) = v.read_with(cx, |v, cx| v.rows(cx));
+    let ghost = used.iter().find(|r| r.name == "ghost").unwrap();
+    assert!(ghost.missing && ghost.secret, "{ghost:?}");
+    let all = v.read_with(cx, |v, cx| v.everything_rows(cx));
+    assert!(all.iter().any(|r| r.name == "ghost" && r.secret));
+    v.update_in(cx, |v, window, cx| {
+        v.open_editor(Some("ghost".into()), window, cx);
+        let ed = v.editor.as_ref().unwrap();
+        assert!(ed.secret && ed.was_secret);
+        assert!(ed.existing.env_secret, "Remove from dev is offered");
+        v.secret_input
+            .update(cx, |i, cx| i.set_value(TYPED, window, cx));
+        v.apply_editor(false, window, cx);
+    });
+    v.update(cx, |v, cx| v.save(cx));
+    cx.run_until_parked();
+    assert_eq!(stored(&fx, "dev", "ghost").as_deref(), Some(TYPED));
+    assert!(!read(&fx, "environments/dev.toml").contains(TYPED));
+}
+
+/// f-2zpz: no edit can join the pending list while a Save runs.
+#[gpui::test]
+fn edits_wait_while_a_save_runs(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    let (v, cx) = &mut view(&fx, cx);
+    v.update_in(cx, |v, window, cx| {
+        v.pending = vec![
+            edit("a", "1", false, Place::Collection),
+            edit("b", "2", false, Place::Collection),
+        ];
+        v.save(cx);
+        assert!(v.saving);
+        v.open_editor(Some("a".into()), window, cx);
+        v.value_input
+            .update(cx, |i, cx| i.set_value("changed", window, cx));
+        v.apply_editor(false, window, cx);
+        assert_eq!(v.pending().len(), 2, "the edit was refused");
+    });
+    cx.run_until_parked();
+    v.read_with(cx, |v, _| assert!(v.pending().is_empty()));
+    assert!(read(&fx, "collection.toml").contains("a = \"1\""));
+}
+
+/// f-cexy: the view follows the tab in front.
+#[gpui::test]
+fn the_view_follows_the_active_tab(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    let ws = fx.ws.clone();
+    let (root_view, cx) = cx.add_window_view(|window, cx| WorkspaceView::new(ws, window, cx));
+    root_view.update_in(cx, |r, window, cx| r.open_variables(None, window, cx));
+    let v = root_view.read_with(cx, |r, _| r.variables_view()).unwrap();
+    assert_eq!(
+        v.read_with(cx, |v, _| v.tab().cloned()),
+        Some(fx.tab.clone())
+    );
+    let b = fx
+        .ws
+        .update(cx, |w, cx| w.new_scratch_tab("{{other}}".into(), cx));
+    fx.ws.update(cx, |w, cx| {
+        let ix = w.tabs().iter().position(|t| *t == b).unwrap();
+        w.activate_tab(ix, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(v.read_with(cx, |v, _| v.tab().cloned()), Some(b));
+}
+
+/// f-a0m0: a plain request variable whose value uses a secret is edited as plain.
+#[gpui::test]
+fn a_plain_value_that_uses_a_secret_is_edited_as_plain(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    let (v, cx) = &mut view(&fx, cx);
+    v.update_in(cx, |v, window, cx| {
+        v.open_editor(Some("greet".into()), window, cx);
+        let ed = v.editor.as_ref().unwrap();
+        assert!(!ed.secret && !ed.was_secret);
+        assert_eq!(ed.place, Place::Request);
+        assert_eq!(v.value_input.read(cx).value().as_ref(), "Hi {{token}}");
+    });
+}
+
+/// f-5xnp: Secret on a request variable takes it out of the request on Save.
+#[gpui::test]
+fn a_request_variable_made_secret_leaves_the_request(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    let (v, cx) = &mut view(&fx, cx);
+    v.update_in(cx, |v, window, cx| {
+        v.open_editor(Some("region".into()), window, cx);
+        v.set_secret(true, window, cx);
+        v.apply_editor(false, window, cx);
+        v.save(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(stored(&fx, "dev", "region").as_deref(), Some("eu"));
+    let vars = fx.tab.read_with(cx, |t, _| t.draft.vars.clone());
+    assert!(vars.iter().all(|v| v.name != "region"), "{vars:?}");
+}
+
+/// f-5xnp: Secret is off, with the reason, for a folder or collection variable.
+#[gpui::test]
+fn secret_is_disabled_for_folder_and_collection_variables(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    let (v, cx) = &mut view(&fx, cx);
+    v.update_in(cx, |v, window, cx| {
+        for name in ["host", "spare"] {
+            v.open_editor(Some(name.into()), window, cx);
+            assert_eq!(
+                v.editor.as_ref().unwrap().secret_lock,
+                Some(SHARED_SECRET_NOTE)
+            );
+            v.set_secret(true, window, cx);
+            assert!(!v.editor.as_ref().unwrap().secret, "{name} stays plain");
+        }
+        v.open_editor(Some("region".into()), window, cx);
+        assert_eq!(v.editor.as_ref().unwrap().secret_lock, None);
+    });
+}
+
+/// f-ybnt: request rows can be removed and renamed.
+#[gpui::test]
+fn request_variables_can_be_removed_and_renamed(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    fx.tab.update(cx, |t, cx| {
+        t.edit(
+            |d| {
+                d.vars.push(Var {
+                    name: "region".into(),
+                    value: "dup".into(),
+                })
+            },
+            cx,
+        )
+    });
+    let (v, cx) = &mut view(&fx, cx);
+    v.update_in(cx, |v, window, cx| {
+        v.request_action("region".into(), true, window, cx);
+        v.name_input
+            .update(cx, |i, cx| i.set_value("zone", window, cx));
+        v.apply_editor(false, window, cx);
+        v.request_action("greet".into(), false, window, cx);
+        assert_eq!(v.pending().len(), 2);
+        v.save(cx);
+    });
+    cx.run_until_parked();
+    let vars = fx.tab.read_with(cx, |t, _| t.draft.vars.clone());
+    let names: Vec<_> = vars
+        .iter()
+        .map(|v| (v.name.as_str(), v.value.as_str()))
+        .collect();
+    assert_eq!(
+        names,
+        [("zone", "eu"), ("api_token", "abc123"), ("region", "dup")],
+        "rename keeps the value and fixes the duplicate; remove drops greet"
+    );
+}
+
+/// f-psv2: a credential-named plain value is masked in rows, layers and the edit panel.
+#[gpui::test]
+fn credential_names_are_masked(cx: &mut TestAppContext) {
+    let fx = fixture(cx, "dev");
+    let (v, cx) = &mut view(&fx, cx);
+    let (used, _) = v.read_with(cx, |v, cx| v.rows(cx));
+    let tok = used.iter().find(|r| r.name == "api_token").unwrap();
+    assert_eq!(tok.value, MASK);
+    assert!(!tok.secret);
+    assert!(
+        tok.layers.iter().all(|l| l.text == MASK),
+        "{:?}",
+        tok.layers
+    );
+    assert!(!format!("{used:?}").contains("abc123"));
+    v.update_in(cx, |v, window, cx| {
+        v.open_editor(Some("api_token".into()), window, cx);
+        assert!(!v.editor.as_ref().unwrap().secret);
+        assert!(v.editor.as_ref().unwrap().masked());
+        assert_eq!(v.secret_input.read(cx).value().as_ref(), "abc123");
+        assert_eq!(v.value_input.read(cx).value().as_ref(), "");
+    });
 }

@@ -243,11 +243,16 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let tab = self.workspace.read(cx).active_tab();
         if let Some((view, _)) = &self.variables {
-            view.update(cx, |v, cx| v.select(name, window, cx));
+            view.update(cx, |v, cx| {
+                if v.tab() != tab.as_ref() {
+                    v.retarget(tab, window, cx);
+                }
+                v.select(name, window, cx)
+            });
             return;
         }
-        let tab = self.workspace.read(cx).active_tab();
         let view = cx.new(|cx| VariablesView::new(self.workspace.clone(), tab, name, window, cx));
         let sub = cx.subscribe(&view, |this, _, _: &DismissEvent, cx| {
             this.variables = None;
