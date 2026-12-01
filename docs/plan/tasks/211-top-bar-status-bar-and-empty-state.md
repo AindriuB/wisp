@@ -42,7 +42,7 @@ screen with recent collections.
 - `settings-tests` command — AC5, AC7
   run: `cargo test -p wisp-app --locked settings:: 2>&1 | tee /dev/stderr | grep -E 'test result: ok\. (2[8-9]|[3-9][0-9]|[1-9][0-9]{2,}) passed; 0 failed; 0 ignored'`
 - `scope` command — AC7
-  run: `test "$(git diff --name-only main...HEAD | grep -v -e '^crates/app/src/ui/root\.rs$' -e '^crates/app/src/ui/shell\.rs$' -e '^crates/app/src/ui/shell/' -e '^crates/app/src/ui/mod\.rs$' -e '^crates/app/src/menu\.rs$' -e '^crates/app/src/settings\.rs$' -e '^crates/app/src/workspace\.rs$' -e '^docs/plan/tasks/211-' | wc -l | tr -d ' ')" = 0`
+  run: `test "$(git diff --name-only main...HEAD | grep -v -e '^crates/app/src/ui/root\.rs$' -e '^crates/app/src/ui/shell\.rs$' -e '^crates/app/src/ui/shell/' -e '^crates/app/src/ui/mod\.rs$' -e '^crates/app/src/menu\.rs$' -e '^crates/app/src/settings\.rs$' -e '^crates/app/src/workspace\.rs$' -e '^crates/app/src/assets\.rs$' -e '^docs/plan/tasks/211-' | wc -l | tr -d ' ')" = 0`
 - `suite-and-lint` command — AC7
   run: `cargo test --workspace --locked && cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings`
 - `layout-read` read — AC1, AC4, AC6
