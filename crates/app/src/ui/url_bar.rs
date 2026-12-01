@@ -1,32 +1,192 @@
 //! Method select, URL input, Send/Cancel, the variable-highlight strip and resolve problems.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::{Component, Path};
+use std::rc::Rc;
 
 use gpui::{
-    Action as _, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _,
-    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement as _, Styled,
-    Subscription, Window, div, px,
+    Action as _, AnyElement, AppContext as _, AsKeystroke as _, Bounds, ClickEvent, ClipboardItem,
+    Context, Entity, EventEmitter, FocusHandle, Focusable as _, Global, Hsla,
+    InteractiveElement as _, IntoElement, KeyBinding, ParentElement, Pixels, Render, SharedString,
+    StatefulInteractiveElement as _, Styled, Subscription, Task, Window, anchored, deferred, div,
+    px,
 };
-use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::IconName;
+use gpui_component::input::{
+    ActivateToken, Escape, InlineToken, InlineTokenClickEvent, InlineTokenHoverEvent, Input,
+    InputContent, InputEvent, InputState, InputToken,
+};
+use gpui_component::kbd::Kbd;
 use gpui_component::select::{Select, SelectEvent, SelectState};
 use gpui_component::tooltip::Tooltip;
-use gpui_component::{ActiveTheme as _, Disableable as _, IndexPath};
+use gpui_component::{ActiveTheme as _, Icon, IndexPath};
 use wisp_core::Method;
-use wisp_core::request::Request;
-use wisp_core::resolve::{
-    AuthReport, Location, Placeholder, Problem, Scope, explain_auth, resolve_with,
-};
-use wisp_storage::vault::LoadStatus;
+use wisp_core::request::{Request, Var};
+use wisp_core::resolve::{AuthReport, Location, Problem, Scope, explain_auth};
+#[cfg(test)]
+use wisp_core::resolve::{Placeholder, resolve_with};
+use wisp_storage::vault::{LoadStatus, StoreKind};
 
-use crate::actions::{SendRequest, ToggleConfirmSend};
+use crate::actions::{SaveRequest, SendRequest, ToggleConfirmSend};
 use crate::guard::{self, Target};
 use crate::highlight::{self, SpanKind, VarState};
 use crate::tab::{Phase, RequestTab, TabEvent};
 use crate::ui::explain::{origin_text, tab_folders};
+use crate::ui::style::{self, ButtonSize, ChipToken, RADIUS_2, SPACE_1, SPACE_2};
 use crate::url_sync::{apply_url_text, display_url, sync_path_vars};
 use crate::vault::EnvState;
 use crate::workspace::{HistoryScope, Workspace, WorkspaceEvent};
+
+mod card;
+mod preview;
+
+use card::{CardModel, CardValue, LOCK_ICON};
+use preview::{MASK, Piece, Preview, REVEAL_NOTE, REVEAL_TIMEOUT, Reveal, RevealStep};
+
+/// The key that opens the card of the token under the caret.
+pub(crate) const ACTIVATE_TOKEN_KEY: &str = "alt-enter";
+/// The key context the binding is scoped to: an `Input` inside the URL bar. GPUI spells
+/// "UrlBar Input" (an `Input` under `UrlBar`) with its descendant operator.
+pub(crate) const ACTIVATE_TOKEN_CONTEXT: &str = "UrlBar > Input";
+/// The method picker's width.
+const METHOD_WIDTH: Pixels = px(110.);
+
+gpui::actions!(
+    url_bar,
+    [
+        /// Close the token card or re-mask the line; falls through to the next binding
+        /// (Cancel) when neither is open.
+        DismissUrlBar
+    ]
+);
+
+/// Marks that this app already has the token binding.
+struct TokenKeys;
+impl Global for TokenKeys {}
+
+/// Bind `alt-enter` to `ActivateToken` in the URL bar's input, and Escape to close the
+/// card, once per app.
+pub(crate) fn bind_token_keys(cx: &mut gpui::App) {
+    if !cx.has_global::<TokenKeys>() {
+        cx.bind_keys([
+            KeyBinding::new(
+                ACTIVATE_TOKEN_KEY,
+                ActivateToken,
+                Some(ACTIVATE_TOKEN_CONTEXT),
+            ),
+            KeyBinding::new("escape", DismissUrlBar, Some("UrlBar")),
+        ]);
+        cx.set_global(TokenKeys);
+    }
+}
+
+/// Events the URL bar emits for the root view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UrlBarEvent {
+    /// Open the Variables view, at `name` when given.
+    OpenVariables { name: Option<String> },
+}
+
+/// How a token chip in the URL field looks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokenLook {
+    Filled(ChipToken),
+    Dynamic,
+    Missing,
+}
+
+/// The `{{name}}` ranges of `text` that become token chips: terminated, non-empty names.
+fn token_ranges(
+    text: &str,
+    draft: &Request,
+    scope: &Scope,
+) -> Vec<(std::ops::Range<usize>, String)> {
+    highlight::url_spans(text, draft, scope)
+        .into_iter()
+        .filter_map(|s| match s.kind {
+            SpanKind::Var { name, state }
+                if state != VarState::Error && !name.trim().is_empty() =>
+            {
+                Some((s.range, name.trim().to_string()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn inline_token(text: &str, name: &str) -> InlineToken {
+    InlineToken::new(name.to_string(), text.to_string())
+}
+
+/// `text` with every `{{name}}` attached as a token, for `set_value`.
+fn content_with_tokens(text: &str, draft: &Request, scope: &Scope) -> InputContent {
+    let mut content = InputContent::new(text.to_string());
+    for (range, name) in token_ranges(text, draft, scope) {
+        let token = inline_token(&text[range.clone()], &name);
+        if let Ok(next) = content.clone().with_token(range, token) {
+            content = next;
+        }
+    }
+    content
+}
+
+/// Set the request's own variable `name` to `value`, adding it if absent.
+pub(crate) fn set_request_var(vars: &mut Vec<Var>, name: &str, value: String) {
+    match vars.iter_mut().find(|v| v.name == name) {
+        Some(v) => v.value = value,
+        None => vars.push(Var {
+            name: name.to_string(),
+            value,
+        }),
+    }
+}
+
+/// Where the environment's secrets live, as the card names it.
+fn store_label(state: Option<&EnvState>) -> &'static str {
+    match state {
+        Some(EnvState::Loaded {
+            status:
+                LoadStatus::Store {
+                    kind: StoreKind::Keychain,
+                    ..
+                },
+            ..
+        }) => "Keychain",
+        Some(EnvState::Loaded {
+            status: LoadStatus::Failed { .. },
+            ..
+        })
+        | Some(EnvState::Error(_)) => "unavailable",
+        _ => "file",
+    }
+}
+
+/// The auth chip: `Auth: Bearer · folder users`.
+fn auth_chip(auth: &AuthReport, folders: &[String]) -> String {
+    match &auth.origin {
+        Some(o) => format!("Auth: {} · {}", auth.kind.label(), origin_text(o, folders)),
+        None => format!("Auth: {}", auth.kind.label()),
+    }
+}
+
+/// The problem chip: the first problem and how many more.
+fn problem_chip(problems: &[String]) -> Option<String> {
+    let first = problems.first()?;
+    Some(match problems.len() {
+        1 => first.clone(),
+        n => format!("{first} (+{} more)", n - 1),
+    })
+}
+
+/// The open token card.
+#[derive(Debug, Clone, PartialEq)]
+struct OpenCard {
+    name: String,
+    bounds: Bounds<Pixels>,
+    /// A click or the keyboard opened it; hover leaving does not close it.
+    pinned: bool,
+}
 
 const METHODS: [(Method, &str); 7] = [
     (Method::Get, "GET"),
@@ -141,6 +301,7 @@ pub(crate) fn location_text(location: &Location) -> String {
 
 /// The live problem lines for a draft. Resolves with `Placeholder`, so `{{$uuid}}`
 /// and friends are fixed values and the output is the same on every call.
+#[cfg(test)]
 pub(crate) fn preview_problems(draft: &Request, scope: &Scope) -> Vec<String> {
     match resolve_with(draft, scope, &mut Placeholder) {
         Ok(_) => Vec::new(),
@@ -183,24 +344,33 @@ fn should_set_text(focused: bool, own_last: Option<&str>, current: &str, want: &
     !(focused && own_last == Some(want))
 }
 
-struct Segment {
-    text: String,
-    kind: SpanKind,
-    tip: Option<SharedString>,
-}
-
 pub struct UrlBar {
     workspace: Entity<Workspace>,
     tab: Entity<RequestTab>,
     method: Entity<SelectState<Vec<SharedString>>>,
     input: Entity<InputState>,
-    segments: Vec<Segment>,
+    /// The bar's root; focus leaving it re-masks a reveal.
+    focus: FocusHandle,
+    /// The first button of an open card, where keyboard activation lands.
+    card_focus: FocusHandle,
+    preview: Preview,
+    reveal: Reveal,
+    reveal_timer: Option<Task<()>>,
+    /// Hover text of each filled-in name on the resolved line (masked for secrets).
+    tips: HashMap<String, SharedString>,
+    cards: HashMap<String, CardModel>,
+    looks: Rc<RefCell<HashMap<String, TokenLook>>>,
+    card: Option<OpenCard>,
+    editor: Option<(Entity<InputState>, Subscription)>,
     problems: Vec<String>,
+    auth_chip: String,
     context_strip: String,
     /// What the draft's URL text was right after this input's own last edit.
     own_last: Option<String>,
     _subs: Vec<Subscription>,
 }
+
+impl EventEmitter<UrlBarEvent> for UrlBar {}
 
 impl UrlBar {
     pub fn new(
@@ -209,6 +379,7 @@ impl UrlBar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        bind_token_keys(cx);
         let (text, method) = {
             let d = &tab.read(cx).draft;
             (display_url(&d.url, &d.params), d.method)
@@ -227,25 +398,43 @@ impl UrlBar {
                 .placeholder("https://example.com/path")
                 .default_value(text)
         });
+        let focus = cx.focus_handle();
         let subs = vec![
             cx.subscribe_in(&select, window, Self::on_method),
             cx.subscribe_in(&input, window, Self::on_input),
             cx.subscribe_in(&tab, window, Self::on_tab),
             cx.subscribe(&workspace, Self::on_workspace),
             cx.observe(&workspace, |_, _, cx| cx.notify()),
+            cx.on_focus_out(&focus, window, |this, _, _, cx| {
+                if this.reveal.hide() {
+                    this.reveal_timer = None;
+                    cx.notify();
+                }
+            }),
         ];
         let mut this = Self {
             workspace,
             tab,
             method: select,
             input,
-            segments: Vec::new(),
+            focus,
+            card_focus: cx.focus_handle(),
+            preview: Preview::default(),
+            reveal: Reveal::default(),
+            reveal_timer: None,
+            tips: HashMap::new(),
+            cards: HashMap::new(),
+            looks: Rc::new(RefCell::new(HashMap::new())),
+            card: None,
+            editor: None,
             problems: Vec::new(),
+            auth_chip: String::new(),
             context_strip: String::new(),
             own_last: None,
             _subs: subs,
         };
         this.refresh(cx);
+        this.tokenize(window, cx);
         this
     }
 
@@ -278,7 +467,7 @@ impl UrlBar {
         &mut self,
         input: &Entity<InputState>,
         event: &InputEvent,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if !matches!(event, InputEvent::Change) {
@@ -290,22 +479,55 @@ impl UrlBar {
             display_url(&d.url, &d.params)
         };
         // Our own programmatic write echoes back as a Change; ignore it.
-        if text.as_ref() == current {
-            return;
+        if text.as_ref() != current {
+            self.tab.update(cx, |t, cx| {
+                t.edit(
+                    |d| {
+                        let (url, params) = apply_url_text(text.as_ref(), &d.params);
+                        d.path = sync_path_vars(&url, &d.path);
+                        d.url = url;
+                        d.params = params;
+                    },
+                    cx,
+                );
+            });
+            let d = &self.tab.read(cx).draft;
+            self.own_last = Some(display_url(&d.url, &d.params));
         }
-        self.tab.update(cx, |t, cx| {
-            t.edit(
-                |d| {
-                    let (url, params) = apply_url_text(text.as_ref(), &d.params);
-                    d.path = sync_path_vars(&url, &d.path);
-                    d.url = url;
-                    d.params = params;
-                },
-                cx,
-            );
+        self.tokenize(window, cx);
+    }
+
+    /// Turn every completed `{{name}}` in the field into a token chip, keeping the selection.
+    /// Idempotent: a range that is already a token is left alone, so the `Change` each
+    /// replacement echoes does nothing.
+    fn tokenize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ranges: Vec<_> = {
+            let text = self.input.read(cx).value();
+            let draft = self.tab.read(cx).draft.clone();
+            let ws = self.workspace.read(cx);
+            let scope = ws.send_scope(&self.tab, cx);
+            token_ranges(text.as_ref(), &draft, &scope)
+                .into_iter()
+                .map(|(r, n)| {
+                    let slice = text[r.clone()].to_string();
+                    (r, n, slice)
+                })
+                .collect()
+        };
+        self.input.update(cx, |s, cx| {
+            let missing: Vec<_> = ranges
+                .into_iter()
+                .filter(|(r, _, _)| !s.tokens().iter().any(|t| t.range() == *r))
+                .collect();
+            if missing.is_empty() {
+                return;
+            }
+            let selected = s.selected_range();
+            for (range, name, slice) in missing {
+                let _ = s.replace_range_with_token(range, inline_token(&slice, &name), window, cx);
+            }
+            s.set_selected_range(selected, cx);
         });
-        let d = &self.tab.read(cx).draft;
-        self.own_last = Some(display_url(&d.url, &d.params));
     }
 
     fn on_tab(
@@ -318,13 +540,13 @@ impl UrlBar {
         match event {
             TabEvent::DraftEdited => {
                 let focused = self.input.read(cx).focus_handle(cx).is_focused(window);
-                self.resync(focused, window, cx);
                 self.refresh(cx);
+                self.resync(focused, window, cx);
             }
             TabEvent::DraftReplaced => {
                 self.own_last = None;
-                self.resync(false, window, cx);
                 self.refresh(cx);
+                self.resync(false, window, cx);
             }
             TabEvent::Saved => self.refresh(cx),
             _ => {}
@@ -358,7 +580,14 @@ impl UrlBar {
         };
         let current = self.input.read(cx).value();
         if take_resync(focused, &mut self.own_last, current.as_ref(), &want) {
-            self.input.update(cx, |s, cx| s.set_value(want, window, cx));
+            let content = {
+                let draft = self.tab.read(cx).draft.clone();
+                let ws = self.workspace.read(cx);
+                let scope = ws.send_scope(&self.tab, cx);
+                content_with_tokens(&want, &draft, &scope)
+            };
+            self.input
+                .update(cx, |s, cx| s.set_value(content, window, cx));
         }
         let ix = method_index(method);
         let shown = self.method.read(cx).selected_index(cx);
@@ -369,17 +598,14 @@ impl UrlBar {
         }
     }
 
-    /// Recompute the highlight strip and the resolve problems.
+    /// Recompute the resolved-URL line, the token cards and the resolve problems, from one
+    /// `resolve_with` call in the scope Send uses.
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        let t = self.tab.read(cx);
-        let draft = t.draft.clone();
-        let path = t.path.clone();
-        let folders = folder_names(path.as_deref());
+        let draft = self.tab.read(cx).draft.clone();
         let ws = self.workspace.read(cx);
-        let scope = ws.scope_for(path.as_deref());
-        let send_scope = ws.send_scope(&self.tab, cx);
-        let auth = explain_auth(&draft, &send_scope);
-        let folders_for_send = tab_folders(ws, &self.tab, cx);
+        let scope = ws.send_scope(&self.tab, cx);
+        let auth = explain_auth(&draft, &scope);
+        let folders = tab_folders(ws, &self.tab, cx);
         let collection = ws
             .collections
             .iter()
@@ -398,26 +624,50 @@ impl UrlBar {
             environment,
             &auth,
             &ws.history_scope(&self.tab, cx),
-            &folders_for_send,
+            &folders,
         );
+        self.auth_chip = auth_chip(&auth, &folders);
+        let env_name = environment.map(|(n, _)| n);
+        let store = store_label(environment.and_then(|(_, s)| s));
+
+        let resolved = preview::resolve(&draft, &scope);
+        self.problems = resolved.problems.iter().map(problem_text).collect();
+        if resolved.preview != self.preview && self.reveal.hide() {
+            self.reveal_timer = None;
+        }
+        self.preview = resolved.preview;
+
         let text = display_url(&draft.url, &draft.params);
-        self.segments = highlight::url_spans(&text, &draft, &scope)
-            .into_iter()
-            .map(|s| {
-                let tip = match &s.kind {
-                    SpanKind::Var { name, .. } => {
-                        Some(highlight::hover_text(name, &draft, &scope, &folders).into())
-                    }
-                    _ => None,
-                };
-                Segment {
-                    text: text.get(s.range.clone()).unwrap_or("").to_string(),
-                    kind: s.kind,
-                    tip,
-                }
-            })
-            .collect();
-        self.problems = preview_problems(&draft, &scope);
+        let mut cards = HashMap::new();
+        let mut looks = HashMap::new();
+        let mut tips = HashMap::new();
+        for (_, name) in token_ranges(&text, &draft, &scope) {
+            let row = resolved.listing.rows.iter().find(|r| r.name == name);
+            let model = CardModel::build(&name, row, &folders, env_name, store);
+            let look = match (&model.value, &model.source) {
+                (CardValue::Missing, _) => TokenLook::Missing,
+                (CardValue::Dynamic, _) => TokenLook::Dynamic,
+                (_, Some((_, chip))) => TokenLook::Filled(*chip),
+                (_, None) => TokenLook::Missing,
+            };
+            tips.insert(
+                name.clone(),
+                SharedString::from(highlight::hover_text(&name, &draft, &scope, &folders)),
+            );
+            looks.insert(name.clone(), look);
+            cards.insert(name, model);
+        }
+        *self.looks.borrow_mut() = looks;
+        self.cards = cards;
+        self.tips = tips;
+        if self
+            .card
+            .as_ref()
+            .is_some_and(|open| !self.cards.contains_key(&open.name))
+        {
+            self.card = None;
+            self.editor = None;
+        }
     }
 
     fn on_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -429,111 +679,428 @@ impl UrlBar {
             window.dispatch_action(SendRequest.boxed_clone(), cx);
         }
     }
+
+    /// Copy the resolved URL. Without `reveal`, each secret part is copied as `{{name}}`.
+    /// With `reveal`, the first call shows the secrets on the line with a note and the
+    /// second copies the real URL and re-masks; Escape, blur or 30 s re-mask without copying.
+    pub fn copy_resolved(&mut self, reveal: bool, _window: &mut Window, cx: &mut Context<Self>) {
+        if !reveal {
+            if self.reveal.hide() {
+                self.reveal_timer = None;
+            }
+            cx.write_to_clipboard(ClipboardItem::new_string(self.preview.masked_copy()));
+            cx.notify();
+            return;
+        }
+        match self.reveal.press() {
+            RevealStep::Shown(generation) => {
+                self.reveal_timer = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(REVEAL_TIMEOUT).await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this.reveal.expire(generation) {
+                            cx.notify();
+                        }
+                    });
+                }));
+            }
+            RevealStep::Copy => {
+                self.reveal_timer = None;
+                cx.write_to_clipboard(ClipboardItem::new_string(self.preview.unmasked()));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Close the card, or re-mask a reveal. True if there was something to dismiss.
+    fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.card.take().is_some() {
+            self.editor = None;
+            self.input.update(cx, |s, cx| s.focus(window, cx));
+            cx.notify();
+            return true;
+        }
+        if self.reveal.hide() {
+            self.reveal_timer = None;
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    fn on_token_hover(&mut self, event: &InlineTokenHoverEvent, cx: &mut Context<Self>) {
+        let name = event.token().id().to_string();
+        if event.is_hovered() {
+            if self.card.as_ref().is_none_or(|c| !c.pinned) {
+                self.card = Some(OpenCard {
+                    name,
+                    bounds: event.bounds(),
+                    pinned: false,
+                });
+                self.editor = None;
+                cx.notify();
+            }
+        } else if self
+            .card
+            .as_ref()
+            .is_some_and(|c| !c.pinned && c.name == name)
+        {
+            self.card = None;
+            cx.notify();
+        }
+    }
+
+    fn on_token_click(
+        &mut self,
+        event: &InlineTokenClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let keyboard = matches!(event.click(), ClickEvent::Keyboard(_));
+        self.open_card(
+            event.token().id().to_string(),
+            event.bounds(),
+            keyboard,
+            window,
+            cx,
+        );
+    }
+
+    /// Pin the card of `name` at `bounds`. Keyboard activation moves focus to its first button.
+    fn open_card(
+        &mut self,
+        name: String,
+        bounds: Bounds<Pixels>,
+        keyboard: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.card.as_ref().is_none_or(|c| c.name != name) {
+            self.editor = None;
+        }
+        self.card = Some(OpenCard {
+            name,
+            bounds,
+            pinned: true,
+        });
+        if keyboard {
+            window.focus(&self.card_focus, cx);
+        }
+        cx.notify();
+    }
+
+    /// A card button was pressed.
+    fn card_action(&mut self, label: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = self.card.clone() else {
+            return;
+        };
+        let request_scope = self
+            .cards
+            .get(&open.name)
+            .is_some_and(CardModel::is_request_scope);
+        match label {
+            "Set value" => self.start_edit(&open.name, window, cx),
+            "Edit value" if request_scope => self.start_edit(&open.name, window, cx),
+            _ => {
+                self.card = None;
+                self.editor = None;
+                cx.emit(UrlBarEvent::OpenVariables {
+                    name: Some(open.name),
+                });
+                cx.notify();
+            }
+        }
+    }
+
+    /// Open the in-place editor on the request's own value of `name`.
+    fn start_edit(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self
+            .tab
+            .read(cx)
+            .draft
+            .vars
+            .iter()
+            .find(|v| v.name == name)
+            .map(|v| v.value.clone())
+            .unwrap_or_default();
+        let editor = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Value")
+                .default_value(raw)
+        });
+        let sub = cx.subscribe_in(&editor, window, |this, editor, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                let value = editor.read(cx).value().to_string();
+                this.commit_edit(value, window, cx);
+            }
+        });
+        editor.update(cx, |s, cx| s.focus(window, cx));
+        self.editor = Some((editor, sub));
+        cx.notify();
+    }
+
+    /// Write the request's own variable for the open card into the draft (unsaved).
+    fn commit_edit(&mut self, value: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = self.card.take() else {
+            return;
+        };
+        self.editor = None;
+        self.tab.update(cx, |t, cx| {
+            t.edit(|d| set_request_var(&mut d.vars, &open.name, value), cx)
+        });
+        self.input.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    fn piece_element(&self, i: usize, piece: &Piece, cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let filled = style::filled_in_color(cx);
+        let el = div().id(("url-piece", i)).flex_none().whitespace_nowrap();
+        match piece {
+            Piece::Text(t) => el
+                .text_color(theme.muted_foreground)
+                .child(t.clone())
+                .into_any_element(),
+            Piece::Filled { name, text } => {
+                let el = el.text_color(filled).child(text.clone());
+                match self.tips.get(name).cloned() {
+                    Some(tip) => el
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .into_any_element(),
+                    None => el.into_any_element(),
+                }
+            }
+            Piece::Dynamic(t) => el
+                .text_color(theme.info)
+                .child(t.clone())
+                .into_any_element(),
+            Piece::Secret(s) if self.reveal.is_shown() => el
+                .text_color(theme.warning)
+                .child(s.reveal().to_string())
+                .into_any_element(),
+            Piece::Secret(_) => el
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(SPACE_1)
+                .text_color(filled)
+                .child(Icon::empty().path(LOCK_ICON))
+                .child(MASK)
+                .into_any_element(),
+            Piece::Missing(n) => el
+                .text_color(theme.danger)
+                .underline()
+                .text_decoration_color(theme.danger)
+                .text_decoration_wavy()
+                .child(format!("{{{{{n}}}}}"))
+                .into_any_element(),
+        }
+    }
+
+    fn resolved_line(&self, guarded: bool, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let (muted, warning, danger, border) = (
+            theme.muted_foreground,
+            theme.warning,
+            theme.danger,
+            theme.border,
+        );
+        let mut url = div()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .text_sm();
+        for (i, piece) in self.preview.pieces.iter().enumerate() {
+            url = url.child(self.piece_element(i, piece, cx));
+        }
+        let chip = |id: &'static str, text: String, color: Hsla| {
+            div()
+                .id(id)
+                .flex_none()
+                .px(SPACE_1)
+                .rounded(RADIUS_2)
+                .border_1()
+                .border_color(border)
+                .text_xs()
+                .text_color(color)
+                .whitespace_nowrap()
+                .child(text)
+        };
+        let problems = SharedString::from(self.problems.join("\n"));
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(SPACE_2)
+            .px(SPACE_2)
+            .min_w_0()
+            .overflow_hidden()
+            .child(url)
+            .children(self.reveal.is_shown().then(|| {
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(warning)
+                    .child(REVEAL_NOTE)
+            }))
+            .child(
+                style::icon_button("url-copy", IconName::Copy, "Copy URL", None).on_click(
+                    cx.listener(|this, _, window, cx| this.copy_resolved(false, window, cx)),
+                ),
+            )
+            .children(self.preview.has_secret().then(|| {
+                style::quiet("url-copy-secrets", "Copy with secrets", ButtonSize::Small).on_click(
+                    cx.listener(|this, _, window, cx| this.copy_resolved(true, window, cx)),
+                )
+            }))
+            .child(chip("auth-chip", self.auth_chip.clone(), muted))
+            .children(problem_chip(&self.problems).map(|text| {
+                chip("problem-chip", text, danger)
+                    .tooltip(move |window, cx| Tooltip::new(problems.clone()).build(window, cx))
+            }))
+            .children(guarded.then(|| {
+                chip("guard-badge", "Confirm before send".into(), warning)
+                    .cursor_pointer()
+                    .tooltip(|window, cx| {
+                        Tooltip::new("Click to turn off confirm before send").build(window, cx)
+                    })
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(ToggleConfirmSend.boxed_clone(), cx)
+                    })
+            }))
+            .into_any_element()
+    }
+
+    fn url_input(&self, cx: &mut Context<Self>) -> Input {
+        let looks = self.looks.clone();
+        let weak = cx.entity().downgrade();
+        let weak_click = weak.clone();
+        Input::new(&self.input)
+            .token(move |ctx, _, cx| {
+                let look = looks.borrow().get(ctx.token().id().as_ref()).copied();
+                let token = InputToken::new(ctx);
+                match look {
+                    Some(TokenLook::Filled(chip)) => token.text_color(style::chip_color(chip, cx)),
+                    Some(TokenLook::Dynamic) => token.text_color(cx.theme().info),
+                    Some(TokenLook::Missing) | None => {
+                        let danger = cx.theme().danger;
+                        token
+                            .text_color(danger)
+                            .underline()
+                            .text_decoration_color(danger)
+                            .text_decoration_wavy()
+                    }
+                }
+            })
+            .on_token_hover(move |event, _, cx| {
+                let _ = weak.update(cx, |this, cx| this.on_token_hover(event, cx));
+            })
+            .on_token_click(move |event, window, cx| {
+                let _ = weak_click.update(cx, |this, cx| this.on_token_click(event, window, cx));
+            })
+    }
+}
+
+/// The shortcut hint of `action`, formatted for the platform, if it is bound.
+fn shortcut_hint(action: &dyn gpui::Action, window: &Window) -> Option<String> {
+    let binding = window.highest_precedence_binding_for_action(action)?;
+    let key = binding.keystrokes().first()?;
+    Some(Kbd::format(key.as_keystroke()))
 }
 
 impl Render for UrlBar {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let sending = self.tab.read(cx).response.phase == Phase::Sending;
         let guarded = guard_state(self.workspace.read(cx), &self.tab).1;
-        let theme = cx.theme();
-        let mut strip = div()
-            .flex()
-            .flex_row()
-            .w_full()
-            .min_w_0()
-            .overflow_hidden()
-            .px_2()
-            .text_sm();
-        for (i, seg) in self.segments.iter().enumerate() {
-            let color = match &seg.kind {
-                SpanKind::Text => theme.foreground,
-                SpanKind::Query => theme.muted_foreground,
-                SpanKind::PathParam { filled: true, .. } => theme.info,
-                SpanKind::PathParam { filled: false, .. } => theme.warning,
-                SpanKind::Var { state, .. } => match state {
-                    VarState::Resolved => theme.success,
-                    VarState::Dynamic => theme.info,
-                    VarState::Unresolved | VarState::Error => theme.danger,
-                },
-            };
-            let mut el = div()
-                .id(("url-seg", i))
-                .whitespace_nowrap()
-                .text_color(color)
-                .child(seg.text.clone());
-            if let Some(tip) = seg.tip.clone() {
-                el = el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx));
-            }
-            strip = strip.child(el);
-        }
-        let mut problems = div()
-            .flex()
-            .flex_col()
-            .px_2()
-            .text_sm()
-            .text_color(theme.danger);
-        for p in &self.problems {
-            problems = problems.child(p.clone());
-        }
         let blocked = !self.problems.is_empty();
-        let button = Button::new("url-send")
-            .label(if sending { "Cancel" } else { "Send" })
-            .disabled(blocked && !sending)
+        let send_hint = shortcut_hint(&SendRequest, window);
+        let save_hint = shortcut_hint(&SaveRequest, window);
+        let label = |name: &str, hint: &Option<String>| match hint {
+            Some(h) => format!("{name}  {h}"),
+            None => name.to_string(),
+        };
+        let send = if sending {
+            style::secondary("url-send", "Cancel", ButtonSize::Regular)
+        } else {
+            style::primary("url-send", label("Send", &send_hint), ButtonSize::Regular)
+        }
+        .tooltip(style::tooltip_text(
+            if sending { "Cancel" } else { "Send" },
+            send_hint.as_deref(),
+        ));
+        let send = style::disabled(send, blocked && !sending)
             .on_click(cx.listener(|this, _, window, cx| this.on_send(window, cx)));
-        let button = if sending { button } else { button.primary() };
+        let save = style::secondary("url-save", label("Save", &save_hint), ButtonSize::Regular)
+            .tooltip(style::tooltip_text("Save", save_hint.as_deref()))
+            .on_click(|_, window, cx| window.dispatch_action(SaveRequest.boxed_clone(), cx));
+
+        let card = self.card.clone().and_then(|open| {
+            let model = self.cards.get(&open.name)?.clone();
+            let editor = self.editor.as_ref().map(|(e, _)| e.clone());
+            let focus = self.card_focus.clone();
+            let el = card::render(&model, editor.as_ref(), &focus, cx);
+            Some(
+                deferred(
+                    anchored()
+                        .position(open.bounds.bottom_left())
+                        .snap_to_window()
+                        .child(div().pt(SPACE_1).child(el)),
+                )
+                .with_priority(1),
+            )
+        });
+        let muted = cx.theme().muted_foreground;
+        let resolved = self.resolved_line(guarded, cx);
+        let url_input = self.url_input(cx);
 
         div()
+            .key_context("UrlBar")
+            .track_focus(&self.focus)
+            .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                if this.dismiss(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &DismissUrlBar, window, cx| {
+                if !this.dismiss(window, cx) {
+                    cx.propagate();
+                }
+            }))
             .flex()
             .flex_col()
-            .gap_1()
-            .py_1()
+            .gap(SPACE_1)
+            .py(SPACE_1)
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_2()
-                    .px_2()
+                    .gap(SPACE_2)
+                    .px(SPACE_2)
                     .min_w_0()
                     .overflow_hidden()
                     .child(
                         div()
                             .flex_none()
-                            .w(px(110.))
+                            .w(METHOD_WIDTH)
                             .child(Select::new(&self.method).id("url-method")),
                     )
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.input)))
-                    .child(div().flex_none().child(button)),
+                    .child(div().flex_1().min_w_0().child(url_input))
+                    .child(div().flex_none().child(save))
+                    .child(div().flex_none().child(send)),
             )
+            .child(resolved)
             .child(
                 div()
-                    .px_2()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
+                    .px(SPACE_2)
+                    .text_xs()
+                    .text_color(muted)
                     .whitespace_nowrap()
                     .overflow_hidden()
-                    .flex()
-                    .flex_row()
-                    .gap_2()
-                    .child(self.context_strip.clone())
-                    .children(guarded.then(|| {
-                        div()
-                            .id("guard-badge")
-                            .flex_none()
-                            .cursor_pointer()
-                            .text_color(theme.warning)
-                            .child("Confirm before send")
-                            .tooltip(|window, cx| {
-                                Tooltip::new("Click to turn off confirm before send")
-                                    .build(window, cx)
-                            })
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(ToggleConfirmSend.boxed_clone(), cx)
-                            })
-                    })),
+                    .child(self.context_strip.clone()),
             )
-            .child(strip)
-            .child(problems)
+            .children(card)
     }
 }
 
@@ -703,5 +1270,451 @@ mod tests {
     fn method_index_matches_list() {
         assert_eq!(method_index(Method::Get), 0);
         assert_eq!(method_index(Method::Options), 6);
+    }
+
+    // ---- 205: resolved-URL preview, copy, token cards ----
+
+    use super::preview::SecretText;
+    use std::cell::RefCell as TestCell;
+    use std::collections::HashMap as TestMap;
+    use std::rc::Rc as TestRc;
+    use wisp_core::request::{CollectionDefaults, Environment, FolderDefaults, KeyValue};
+    use wisp_storage::collection::CollectionTree;
+
+    const SECRET: &str = "s3cr3t-T0KEN/v";
+
+    fn v(n: &str, val: &str) -> Var {
+        Var {
+            name: n.into(),
+            value: val.into(),
+        }
+    }
+
+    /// A tree with collection and `users` folder vars, and an environment.
+    fn tree_and_env(secret: bool) -> (CollectionTree, Environment) {
+        let mut defaults = CollectionDefaults::default();
+        defaults.vars.push(v("scheme", "https"));
+        defaults.vars.push(v("v", "collection-loses"));
+        let mut folder = FolderDefaults::default();
+        folder.vars.push(v("v", "2"));
+        let mut folders = TestMap::new();
+        folders.insert(PathBuf::from("users"), folder);
+        let tree = CollectionTree {
+            root: PathBuf::from("/c"),
+            defaults,
+            folders,
+            nodes: vec![],
+        };
+        let env = Environment {
+            name: "dev".into(),
+            vars: vec![v("host", "api.example.test")],
+            secrets: if secret {
+                vec![v("tok", SECRET)]
+            } else {
+                vec![]
+            },
+        };
+        (tree, env)
+    }
+
+    fn prepared_url(draft: &Request, tree: &CollectionTree, env: &Environment) -> String {
+        let empty = CollectionDefaults::default();
+        let input = wisp_service::plan::SendInput {
+            draft,
+            tab_path: Some(Path::new("users/get.toml")),
+            origin: None,
+            tree: Some(tree),
+            empty_defaults: &empty,
+            env: Some(env),
+        };
+        wisp_service::plan::prepare(&input, &mut Placeholder)
+            .unwrap()
+            .prepared
+            .url
+    }
+
+    #[test]
+    fn preview_equals_send_across_every_scope() {
+        let (tree, env) = tree_and_env(false);
+        let mut draft = Request {
+            url: "{{scheme}}://{{host}}/v{{v}}/users/{{me}}".into(),
+            ..Request::default()
+        };
+        draft.vars.push(v("me", "a b"));
+        draft.params.push(KeyValue {
+            name: "q".into(),
+            value: "{{host}} x".into(),
+            enabled: true,
+        });
+        let scope = tree.scope_for(Path::new("users/get.toml"), Some(&env));
+        let r = preview::resolve(&draft, &scope);
+        assert!(r.problems.is_empty());
+        let sent = prepared_url(&draft, &tree, &env);
+        assert_eq!(r.preview.unmasked(), sent);
+        assert_eq!(r.preview.displayed(), sent);
+        assert!(
+            r.preview
+                .pieces
+                .iter()
+                .any(|p| matches!(p, Piece::Filled { name, .. } if name == "host"))
+        );
+    }
+
+    #[test]
+    fn preview_equals_send_with_a_secret_and_never_shows_it() {
+        let (tree, env) = tree_and_env(true);
+        let mut draft = Request {
+            url: "https://{{host}}/x/{id}".into(),
+            ..Request::default()
+        };
+        draft.path.push(v("id", "{{tok}}"));
+        draft.params.push(KeyValue {
+            name: "key".into(),
+            value: "{{tok}}".into(),
+            enabled: true,
+        });
+        let scope = tree.scope_for(Path::new("users/get.toml"), Some(&env));
+        let r = preview::resolve(&draft, &scope);
+        let sent = prepared_url(&draft, &tree, &env);
+        assert_eq!(r.preview.unmasked(), sent);
+        let shown = r.preview.displayed();
+        let copied = r.preview.masked_copy();
+        for text in [&shown, &copied, &format!("{:?}", r.preview)] {
+            assert!(!text.contains("s3cr3t"), "{text}");
+            assert!(!text.contains("T0KEN"), "{text}");
+        }
+        assert!(copied.contains("{{tok}}"), "{copied}");
+        assert!(shown.contains(MASK));
+    }
+
+    #[test]
+    fn set_request_var_adds_or_updates() {
+        let mut vars = vec![v("a", "1")];
+        set_request_var(&mut vars, "a", "2".into());
+        set_request_var(&mut vars, "b", "3".into());
+        assert_eq!(vars, vec![v("a", "2"), v("b", "3")]);
+    }
+
+    #[test]
+    fn chips_name_the_auth_source_and_problems() {
+        use wisp_core::resolve::{AuthApplication, AuthKind, Origin};
+        let auth = AuthReport {
+            kind: AuthKind::Bearer,
+            origin: Some(Origin::Folder(0)),
+            application: AuthApplication::None,
+            fields: vec![],
+        };
+        assert_eq!(
+            auth_chip(&auth, &["users".into()]),
+            "Auth: Bearer · folder users"
+        );
+        assert_eq!(problem_chip(&[]), None);
+        assert_eq!(
+            problem_chip(&["a".into(), "b".into(), "c".into()]).as_deref(),
+            Some("a (+2 more)")
+        );
+    }
+
+    #[test]
+    fn owned_files_log_nothing() {
+        for (file, src) in [
+            ("url_bar.rs", include_str!("url_bar.rs")),
+            ("preview.rs", include_str!("url_bar/preview.rs")),
+            ("card.rs", include_str!("url_bar/card.rs")),
+            ("highlight.rs", include_str!("../highlight.rs")),
+        ] {
+            for mac in [
+                "tracing::",
+                "trace!(",
+                "debug!(",
+                "info!(",
+                "warn!(",
+                "error!(",
+            ] {
+                // Split so this test's own text does not match itself.
+                let needle = mac.to_string();
+                let hits = src.matches(&needle).count();
+                let own = if file == "url_bar.rs" { 1 } else { 0 };
+                assert!(hits <= own, "{file} logs via {mac}");
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn activate_token_binding(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            bind_token_keys(cx);
+            bind_token_keys(cx);
+            let keymap = cx.key_bindings();
+            let keymap = keymap.borrow();
+            let found: Vec<_> = keymap.bindings_for_action(&ActivateToken).collect();
+            assert_eq!(found.len(), 1, "bound once per app");
+            let ks = found[0].keystrokes()[0].as_keystroke();
+            assert_eq!(ks.key, "enter");
+            assert!(ks.modifiers.alt);
+            let ctx = gpui::KeyContext::parse("UrlBar").unwrap();
+            let input = gpui::KeyContext::parse("Input").unwrap();
+            assert!(found[0].predicate().unwrap().eval(&[ctx, input]));
+            assert!(
+                !found[0]
+                    .predicate()
+                    .unwrap()
+                    .eval(&[gpui::KeyContext::parse("Input").unwrap()])
+            );
+        });
+    }
+
+    fn bar_for(
+        url: &str,
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        gpui::WindowHandle<UrlBar>,
+        Entity<UrlBar>,
+        Entity<RequestTab>,
+    ) {
+        use crate::settings::Settings;
+        use std::sync::Arc;
+        use wisp_storage::vault::MemoryStore;
+        cx.update(gpui_component::init);
+        let workspace = cx.new(|cx| {
+            Workspace::new(
+                Settings::default(),
+                None,
+                None,
+                Arc::new(MemoryStore::new()),
+                cx,
+            )
+        });
+        let tab = workspace.update(cx, |w, cx| w.new_scratch_tab(url.into(), cx));
+        let ws = workspace.clone();
+        let t = tab.clone();
+        let window = cx.add_window(|window, cx| UrlBar::new(ws, t, window, cx));
+        let bar = window.root(cx).unwrap();
+        cx.run_until_parked();
+        (window, bar, tab)
+    }
+
+    /// Put a known secret on the line, as an environment secret would.
+    fn with_secret(bar: &Entity<UrlBar>, cx: &mut gpui::TestAppContext) {
+        bar.update(cx, |b, _| {
+            b.preview = Preview {
+                pieces: vec![
+                    Piece::Text("https://h.test/?key=".into()),
+                    Piece::Secret(SecretText::new("tok", SECRET)),
+                ],
+                sendable: true,
+            };
+        });
+    }
+
+    fn clipboard(cx: &mut gpui::TestAppContext) -> Option<String> {
+        cx.read_from_clipboard().and_then(|c| c.text())
+    }
+
+    #[gpui::test]
+    fn copy_writes_secrets_as_names(cx: &mut gpui::TestAppContext) {
+        let (window, bar, _) = bar_for("https://h.test/", cx);
+        with_secret(&bar, cx);
+        window
+            .update(cx, |b, window, cx| b.copy_resolved(false, window, cx))
+            .unwrap();
+        assert_eq!(
+            clipboard(cx).as_deref(),
+            Some("https://h.test/?key={{tok}}")
+        );
+    }
+
+    #[gpui::test]
+    fn copy_with_secrets_reveals_first_and_copies_on_the_second_press(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (window, bar, _) = bar_for("https://h.test/", cx);
+        with_secret(&bar, cx);
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
+        window
+            .update(cx, |b, window, cx| b.copy_resolved(true, window, cx))
+            .unwrap();
+        assert_eq!(
+            clipboard(cx).as_deref(),
+            Some("before"),
+            "first press only reveals"
+        );
+        assert!(bar.read_with(cx, |b, _| b.reveal.is_shown()));
+        window
+            .update(cx, |b, window, cx| b.copy_resolved(true, window, cx))
+            .unwrap();
+        assert_eq!(
+            clipboard(cx).as_deref(),
+            Some(format!("https://h.test/?key={SECRET}").as_str())
+        );
+        assert!(!bar.read_with(cx, |b, _| b.reveal.is_shown()), "re-masked");
+    }
+
+    #[gpui::test]
+    fn reveal_remasks_after_thirty_seconds_and_on_escape(cx: &mut gpui::TestAppContext) {
+        let (window, bar, _) = bar_for("https://h.test/", cx);
+        with_secret(&bar, cx);
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
+        window
+            .update(cx, |b, window, cx| b.copy_resolved(true, window, cx))
+            .unwrap();
+        cx.executor()
+            .advance_clock(REVEAL_TIMEOUT - std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(bar.read_with(cx, |b, _| b.reveal.is_shown()));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        cx.run_until_parked();
+        assert!(!bar.read_with(cx, |b, _| b.reveal.is_shown()));
+        window
+            .update(cx, |b, window, cx| b.copy_resolved(true, window, cx))
+            .unwrap();
+        let dismissed = window
+            .update(cx, |b, window, cx| b.dismiss(window, cx))
+            .unwrap();
+        assert!(dismissed);
+        assert!(!bar.read_with(cx, |b, _| b.reveal.is_shown()));
+        assert_eq!(clipboard(cx).as_deref(), Some("before"), "nothing copied");
+    }
+
+    #[gpui::test]
+    fn url_tokens_become_chips_and_cards(cx: &mut gpui::TestAppContext) {
+        let (_, bar, _) = bar_for("https://h.test/{{gone}}/{{$uuid}}", cx);
+        let names: Vec<String> = bar.read_with(cx, |b, cx| {
+            b.input
+                .read(cx)
+                .tokens()
+                .iter()
+                .map(|t| t.token().id().to_string())
+                .collect()
+        });
+        assert_eq!(names, ["gone", "$uuid"]);
+        bar.read_with(cx, |b, _| {
+            assert!(b.cards["gone"].is_missing());
+            assert_eq!(b.looks.borrow()["gone"], TokenLook::Missing);
+            assert_eq!(b.looks.borrow()["$uuid"], TokenLook::Dynamic);
+            assert!(!b.preview.sendable);
+        });
+    }
+
+    #[gpui::test]
+    fn set_value_writes_the_request_variable_into_the_draft(cx: &mut gpui::TestAppContext) {
+        let (window, bar, tab) = bar_for("https://h.test/{{gone}}", cx);
+        window
+            .update(cx, |b, window, cx| {
+                b.open_card("gone".into(), Bounds::default(), true, window, cx);
+                b.card_action("Set value", window, cx);
+                assert!(b.editor.is_some());
+                b.commit_edit("v1".into(), window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            tab.read_with(cx, |t, _| t.draft.vars.clone()),
+            vec![v("gone", "v1")]
+        );
+        bar.read_with(cx, |b, _| {
+            assert!(b.card.is_none());
+            assert!(b.preview.sendable);
+            assert_eq!(b.preview.unmasked(), "https://h.test/v1");
+            assert!(b.problems.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn edit_value_outside_the_request_opens_variables(cx: &mut gpui::TestAppContext) {
+        let (window, bar, tab) = bar_for("https://h.test/{{r}}/{{c}}", cx);
+        tab.update(cx, |t, cx| t.edit(|d| d.vars.push(v("r", "rv")), cx));
+        cx.run_until_parked();
+        let events = TestRc::new(TestCell::new(Vec::new()));
+        let sink = events.clone();
+        cx.update(|cx| {
+            cx.subscribe(&bar, move |_, e: &UrlBarEvent, _| {
+                sink.borrow_mut().push(e.clone())
+            })
+            .detach()
+        });
+        window
+            .update(cx, |b, window, cx| {
+                // A collection-scope card: Edit value goes to the Variables view.
+                b.cards.insert(
+                    "c".into(),
+                    CardModel {
+                        name: "c".into(),
+                        value: CardValue::Plain("cv".into()),
+                        source: Some(("collection".into(), ChipToken::Collection)),
+                        shadowed: vec![],
+                    },
+                );
+                b.open_card("c".into(), Bounds::default(), false, window, cx);
+                b.card_action("Edit value", window, cx);
+                assert!(b.card.is_none());
+                // A request-scope card: Edit value edits in place; Open in Variables emits.
+                b.open_card("r".into(), Bounds::default(), false, window, cx);
+                b.card_action("Edit value", window, cx);
+                assert!(b.editor.is_some());
+                b.card_action("Open in Variables", window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                UrlBarEvent::OpenVariables {
+                    name: Some("c".into())
+                },
+                UrlBarEvent::OpenVariables {
+                    name: Some("r".into())
+                },
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn keyboard_opens_the_card_and_escape_returns_to_the_url(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (bar, vcx) = {
+            use crate::settings::Settings;
+            use std::sync::Arc;
+            use wisp_storage::vault::MemoryStore;
+            let workspace = cx.new(|cx| {
+                Workspace::new(
+                    Settings::default(),
+                    None,
+                    None,
+                    Arc::new(MemoryStore::new()),
+                    cx,
+                )
+            });
+            let tab = workspace.update(cx, |w, cx| {
+                w.new_scratch_tab("https://h.test/{{gone}}".into(), cx)
+            });
+            cx.add_window_view(|window, cx| UrlBar::new(workspace, tab, window, cx))
+        };
+        vcx.run_until_parked();
+        let range = bar.update_in(vcx, |b, window, cx| {
+            let range = b.input.read(cx).tokens()[0].range();
+            b.input.update(cx, |s, cx| {
+                s.focus(window, cx);
+                s.set_selected_range(range.clone(), cx);
+            });
+            range
+        });
+        assert_eq!(range, 15..23);
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("alt-enter");
+        vcx.run_until_parked();
+        bar.update_in(vcx, |b, window, _| {
+            let card = b.card.clone().expect("alt-enter opens the card");
+            assert_eq!(card.name, "gone");
+            assert!(card.pinned);
+            assert!(b.card_focus.is_focused(window), "focus moves into the card");
+        });
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        bar.update_in(vcx, |b, window, cx| {
+            assert!(b.card.is_none(), "escape closes the card");
+            assert!(b.input.read(cx).focus_handle(cx).is_focused(window));
+        });
     }
 }
