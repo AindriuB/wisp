@@ -1,0 +1,8 @@
+name = "Get user"
+method = "GET"
+url = "{{baseUrl}}/users/{{userId}}?key={{apiKey}}"
+
+[[headers]]
+name = "X-Org"
+value = "{{orgId}}"
+enabled = true

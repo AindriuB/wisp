@@ -20,6 +20,7 @@ no row is one `planner` cannot find, and will re-plan.
 
 | Date | Task IDs | Summary | Heading (grep this exact string) |
 |---|---|---|---|
+| 2026-12-02 | 212 | Board screenshots in CI: `WISP_SCENE` hook, fixture collection, new `screens.yml` (10 PNGs, both themes); capture moved out of measure.yml; run found by branch and head commit | ## 2026-12-02 — 0.6.0 board screenshots in CI (task 212) |
 | 2026-12-02 | 211 | Top bar, status bar, unsaved-tab dot, first-run empty state with recent collections; chrono for local saved time; 24 px menu-bar buttons accepted | ## 2026-12-02 — 0.6.0 top bar, status bar and empty state (task 211) |
 | 2026-12-01 | 209 | Menu bar and command registry (native on macOS, `AppMenuBar` elsewhere), Copy as curl, Secrets storage guarded by Save (AC10), no "Send anyway"; Alt/F10 deferred | ## 2026-12-01 — 0.6.0 menu bar and commands (task 209) |
 | 2026-12-01 | 210 | 0.6.0 wave 2 sizes: Windows GUI 16,211,968 B (+374,784 B over wave 1, not attributable per task, f-h4tk); CLIs unchanged | ## 2026-12-01 — 0.6.0 wave 2 sizes measured (task 210) |

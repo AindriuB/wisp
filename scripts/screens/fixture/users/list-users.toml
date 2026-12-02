@@ -1,0 +1,11 @@
+name = "List users"
+method = "GET"
+url = "{{baseUrl}}/orgs/{{orgId}}/users?role={{role}}&limit={{limit}}"
+
+[vars]
+limit = "50"
+
+[[headers]]
+name = "X-Api-Key"
+value = "{{apiKey}}"
+enabled = true
