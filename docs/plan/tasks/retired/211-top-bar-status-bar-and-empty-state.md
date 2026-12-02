@@ -53,3 +53,6 @@ screen with recent collections.
 ## Out of scope
 - Zoom, Duplicate, Find in response and Compare with previous (open question).
 - Screenshots (212), docs (213).
+
+## Outcome
+Merged at a2c1ccb (verified, reviewer APPROVE) after two rounds. The top bar, status bar, unsaved-tab dot, empty state and `Settings.recent_collections` are in. User decisions: `chrono` is allowed as a direct `wisp-app` dependency for the local saved time (AC3 and AC7 amended; f-y93m, n-vjtt). The 24 px `AppMenuBar` buttons on Windows and Linux are accepted as a known residual under AC6 (f-2188, n-7vh6). Carried to PLAN: f-c1r2, f-22xz, f-sd9c, f-t615 and the 24 px menu-bar residual. Hand check owed: on a dirty tab, hover the dot and the close button and confirm the "Unsaved changes" tooltip shows.
