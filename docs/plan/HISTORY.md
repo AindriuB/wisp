@@ -17,6 +17,10 @@ in the same commit.
 **Cost:** <what was hard, what was tried and abandoned, what not to retry.>
 -->
 
+## 2026-12-02 — Windows GUI size limit raised to 18,000,000 B (task 216)
+The "Check Windows exe size" step in `release.yml` now fails only above 18,000,000 bytes, and its error message names that limit. The step stays, so a runaway size is still caught.
+**Cost:** The user decided this on 2026-12-02 because release dry run 46961796838 failed on the old 16,000,000 B limit (wisp.exe was 16,416,768 B), while the 0.6.0 spec makes size a goal, not a gate. Removing the check was the alternative; the user chose to raise it instead. Do not tighten it back without a spec change.
+
 ## 2026-12-02 — 0.6.0 docs (task 213)
 The README now describes 0.6.0: the new look, wrapped and highlighted bodies, the resolved-URL preview and token cards, the Variables view with its precedence order and secret rules, the menu bar, Copy as curl and the first-run screen. It shows screenshots from 212's artifact, and "Still missing" says only scripts outside the simple `pm.test` form stay untranslated. `docs/architecture.md` covers `list_vars`, the app tokens, the highlighter `Language` interface, the menu model and Copy as curl masking.
 **Cost:** f-km6a: the README says the Variables view "replaces" the per-request Vars tab, but a read-only Variables sub-tab remains (`crates/app/src/ui/request/mod.rs:45`); P3, open. f-j8k9: the screenshots show "Wisp 0.5.0", so regenerate them after the version bump or they date the release.

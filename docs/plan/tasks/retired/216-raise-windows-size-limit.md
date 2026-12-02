@@ -31,3 +31,7 @@ decision, raise the limit to 18,000,000 bytes rather than remove the step.
 - Removing the size step, or adding any other size check or budget.
 - Any other change to `release.yml`, `measure.yml` or the measure budgets.
 - Dispatching the release dry run (214's AC3).
+
+## Outcome
+
+Merged at c8b913951bca. The "Check Windows exe size" step in `.github/workflows/release.yml` now fails above 18000000 bytes and its message names that limit; 16000000 no longer appears. Nothing else in the workflow changed.
