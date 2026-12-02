@@ -89,6 +89,11 @@ pub struct OpenCollection {
 }
 
 impl OpenCollection {
+    /// Whether history writing is off for this collection.
+    pub fn history_is_off(&self) -> bool {
+        matches!(self.history, HistoryState::Off(_))
+    }
+
     fn new(tree: CollectionTree, environments: Vec<String>) -> Self {
         Self {
             tree,
@@ -1552,6 +1557,11 @@ impl Workspace {
     pub fn open_collection(&mut self, root: &Path, cx: &mut Context<Self>) -> anyhow::Result<()> {
         let ix = self.add_collection(root, cx)?;
         self.activate_collection(ix, cx);
+        let root = root.to_path_buf();
+        self.update_settings(
+            |s| crate::settings::push_recent(&mut s.recent_collections, &root),
+            cx,
+        );
         Ok(())
     }
 
