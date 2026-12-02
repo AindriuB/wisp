@@ -20,7 +20,7 @@ than no plan.
 
 ### v0.6.0 (spec agreed 2026-11-21)
 
-Spec: `docs/plan/specs/2026-11-21-wisp-0-6-0.md` (lean-up and polish: visual language, body rendering and highlighting, resolved-URL preview, one Variables view, menu bar, first-run state). The user accepted all recommendations for Q1-Q9, including keeping the resolver's variable precedence. Tasks 200-214 are planned in six waves (`docs/plan/tasks/`). Wave 1 is merged: 200 (design tokens and buttons, PR #172), 201 (GPUI spike, done: outcome in the spec), 202 (core variable listing, PR #173) and 203 (copy-as-curl core, PR #174), main at 343723e. Wave 2 is merged: 204 (PR #179), 205 (PR #181), 206 (variables view, PR #182, with its fixes in 215, PR #183), 207 (PR #180) and 208 (PR #177); task 210 (measure wave 2) is recorded. The 201 spike is dropped in rig (research only, outcome in the spec). Task 209 (menu bar and commands) is recorded after one review round; its 2026-12-01 user decisions are in HISTORY. Hand checks owed: the menu, prompt and clipboard flows were not tried in the running app, and on Windows and Linux the in-window menu bar was only compiled. Next is wave 4: 211 (top bar, status bar and empty state), then 212 (board screenshots in CI), then 213 (docs) and 214 (measure and release dry run).
+Spec: `docs/plan/specs/2026-11-21-wisp-0-6-0.md` (lean-up and polish: visual language, body rendering and highlighting, resolved-URL preview, one Variables view, menu bar, first-run state). The user accepted all recommendations for Q1-Q9, including keeping the resolver's variable precedence. Tasks 200-214 are planned in six waves (`docs/plan/tasks/`). Wave 1 is merged: 200 (design tokens and buttons, PR #172), 201 (GPUI spike, done: outcome in the spec), 202 (core variable listing, PR #173) and 203 (copy-as-curl core, PR #174), main at 343723e. Wave 2 is merged: 204 (PR #179), 205 (PR #181), 206 (variables view, PR #182, with its fixes in 215, PR #183), 207 (PR #180) and 208 (PR #177); task 210 (measure wave 2) is recorded. The 201 spike is dropped in rig (research only, outcome in the spec). Task 209 (menu bar and commands) is recorded after one review round; its 2026-12-01 user decisions are in HISTORY. Hand checks owed: the menu, prompt and clipboard flows were not tried in the running app, and on Windows and Linux the in-window menu bar was only compiled. Task 211 (top bar, status bar and empty state) is recorded after two review rounds; its decisions are in HISTORY. Hand checks owed for 211: on a dirty tab, hover the dot and the close button and confirm the "Unsaved changes" tooltip shows. Next is wave 4: 212 (board screenshots in CI), then 213 (docs) and 214 (measure and release dry run).
 
 ### v0.5.0 (released 2026-11-21)
 
@@ -36,6 +36,13 @@ Task 199 (JSON assertion numbers compare by value, so `1` equals `1.0`; strings 
 - [P3] The rig task's title and body still say "Send asks first".
 - [P3] If 209's contract is ever amended again, rewrite the retired task file as one contract; it has three amendment blocks.
 - [P3] The leftover `#[allow(dead_code)] // consumed by task 209` on `body_editor` in `crates/app/src/ui/request/mod.rs` can go.
+
+### Follow-ups from task 211 (top bar, status bar and empty state; not scheduled)
+- [P3] 24 px `AppMenuBar` buttons on Windows and Linux, below the 26 px target of AC6; the user accepted it as a known residual (f-2188). Take it with the Alt/F10 menu-bar item above.
+- [P3] f-c1r2: Recent stores the path as given while `add_collection` canonicalizes (`crates/app/src/workspace.rs:1562`), so a symlinked and a real path make two entries. Push the canonical root.
+- [P3] f-22xz: the status bar stats the active tab file (`shell.rs:146`) and the empty state runs `is_dir` on up to 10 recent paths (`root.rs:1355`) on every render; a stalled mount blocks the UI thread. Cache on open, save and settings change.
+- [P3] f-sd9c: the `hovered` parameter of `show_unsaved_dot` (`shell.rs:94`) is always false in production (`root.rs:1284`; hover is `group_hover`), so its test asserts a rule the view never uses.
+- NOTE f-t615: `is_enabled` and `is_checked` in `menu.rs` were made `pub(crate)` for the settings popup, outside the Owns parenthetical; visibility only.
 
 ### Follow-ups from task 200 (design tokens and buttons; not scheduled)
 - [P3] 172-1: `parse_hex` accepts a leading `+` (`#+abcde`) instead of falling back to the default.

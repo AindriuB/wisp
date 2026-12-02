@@ -100,6 +100,7 @@ mod tests {
         Plus,
         Replace,
         Search,
+        Settings,
         TriangleAlert,
     );
 
