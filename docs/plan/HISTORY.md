@@ -17,6 +17,10 @@ in the same commit.
 **Cost:** <what was hard, what was tried and abandoned, what not to retry.>
 -->
 
+## 2026-12-02 — Dev-profile debug info trimmed (task 217)
+The workspace `[profile.dev]` now keeps line tables only and dependencies get no debug info, so panic backtraces still show file:line while `target/` shrinks. This is dev tooling by user decision, not a 0.6.0 feature, and the release profile is unchanged.
+**Cost:** Worktrees were filling the disk. After a full `cargo test --workspace` the 217 worktree's `target/` was 2.5 GB, against 4.8-7.1 GB for task worktrees 211-213 before the change. Agent builds also use sccache and `CARGO_INCREMENTAL=0` through the user's Claude settings, which is environment and not in the repo. Do not touch `[profile.release*]` to save space: the measured shipped sizes depend on it.
+
 ## 2026-12-02 — 0.6.0 measured and release dry-run green (task 214)
 Measure run 46941970399 (main 3469c6c) and release dry run 46970612065 (main 5bf91aa, draft) are green. The 0.6.0 Windows GUI is 16,416,768 B, up 592,896 B over 0.5.0; the Windows CLI is 4,346,880 B, unchanged and 2,993,152 B under its limit. All three archives carry `wisp-cli` and `SHA256SUMS` lists three `Wisp-*` files. All 0.6.0 build work is now merged; the macOS hand test, bump, tag and publish are the user's.
 **Cost:** Wave 2 (204, 205, 206, 207, 215) grew the Windows GUI +374,784 B over wave 1 with no per-task runs, so the growth is justified as combined wave-2 growth (f-gsrc): five feature tasks (body rendering and highlighting, URL preview and token cards, Variables view, sidebar and sub-tabs, save lifetime) landed together and were not measured one by one. No later interval exceeded 250,000 B. The first dry run (46961796838) failed on the old 16,000,000 B gate, which led to 216; the dry run was repeated after it. The result file's growth attribution puts 210 in the wrong interval (f-49zm, P3). The draft `dryrun-46970612065` is left for the user to delete.
