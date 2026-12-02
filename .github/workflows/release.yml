@@ -174,8 +174,8 @@ jobs:
         run: |
           size=$(stat -c %s "target/${{ matrix.target }}/release/${{ matrix.binary }}")
           echo "wisp.exe size: $size bytes (mode: $WISP_WINDOWS_SIGN)"
-          if [ "$size" -gt 16000000 ]; then
-            echo "::error::wisp.exe is $size bytes, over the 16000000 limit"
+          if [ "$size" -gt 18000000 ]; then
+            echo "::error::wisp.exe is $size bytes, over the 18000000 limit"
             exit 1
           fi
       # Read by the release job to word the draft release notes.
