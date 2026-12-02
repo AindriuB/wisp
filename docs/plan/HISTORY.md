@@ -17,6 +17,10 @@ in the same commit.
 **Cost:** <what was hard, what was tried and abandoned, what not to retry.>
 -->
 
+## 2026-12-02 — 0.6.0 measured and release dry-run green (task 214)
+Measure run 46941970399 (main 3469c6c) and release dry run 46970612065 (main 5bf91aa, draft) are green. The 0.6.0 Windows GUI is 16,416,768 B, up 592,896 B over 0.5.0; the Windows CLI is 4,346,880 B, unchanged and 2,993,152 B under its limit. All three archives carry `wisp-cli` and `SHA256SUMS` lists three `Wisp-*` files. All 0.6.0 build work is now merged; the macOS hand test, bump, tag and publish are the user's.
+**Cost:** Wave 2 (204, 205, 206, 207, 215) grew the Windows GUI +374,784 B over wave 1 with no per-task runs, so the growth is justified as combined wave-2 growth (f-gsrc): five feature tasks (body rendering and highlighting, URL preview and token cards, Variables view, sidebar and sub-tabs, save lifetime) landed together and were not measured one by one. No later interval exceeded 250,000 B. The first dry run (46961796838) failed on the old 16,000,000 B gate, which led to 216; the dry run was repeated after it. The result file's growth attribution puts 210 in the wrong interval (f-49zm, P3). The draft `dryrun-46970612065` is left for the user to delete.
+
 ## 2026-12-02 — Windows GUI size limit raised to 18,000,000 B (task 216)
 The "Check Windows exe size" step in `release.yml` now fails only above 18,000,000 bytes, and its error message names that limit. The step stays, so a runaway size is still caught.
 **Cost:** The user decided this on 2026-12-02 because release dry run 46961796838 failed on the old 16,000,000 B limit (wisp.exe was 16,416,768 B), while the 0.6.0 spec makes size a goal, not a gate. Removing the check was the alternative; the user chose to raise it instead. Do not tighten it back without a spec change.
