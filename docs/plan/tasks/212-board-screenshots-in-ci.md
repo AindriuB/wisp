@@ -32,7 +32,7 @@ states, 4 buttons, toolbar and menus.
 
 ## Checks
 - `screens-run` command — AC3
-  run: `git diff --exit-code main...HEAD -- .github/workflows/measure.yml && gh run list --workflow screens.yml --branch "$(git branch --show-current)" --limit 1 --json conclusion -q '.[0].conclusion' | grep -x success`
+  run: `git diff --exit-code main...HEAD -- .github/workflows/measure.yml && gh run list --branch "$(git branch --show-current)" --commit "$(git rev-parse HEAD)" --json workflowName,conclusion,databaseId -q '[.[] | select(.workflowName == "Screens")][0].conclusion' | grep -x success`
 - `hook-inert` command — AC1
   run: `cargo test -p wisp-app --locked screen_hook 2>&1 | tee /dev/stderr | grep -E 'test result: ok\. ([3-9]|[1-9][0-9]+) passed; 0 failed; 0 ignored'`
 - `scope` command — AC6
@@ -53,3 +53,4 @@ states, 4 buttons, toolbar and menus.
   3. `hook-inert` (171-3): the regex lower bound `[2-9]` becomes `[3-9]`. Reason: AC1 names at least three `screen_hook_*` tests, so a gate of 2 let one be missing.
 - 2026-12-02, settling review finding f-g75z (user decision):
   4. Owns, AC3, `screens-run`, `scope`: the capture moves from `measure.yml` to a new `.github/workflows/screens.yml` triggered on `pull_request` (paths: `crates/app/**`, `scripts/screens/**`, the workflow itself) and `workflow_dispatch`; `measure.yml` must end unchanged from main, so `scope` no longer allows it and `screens-run` asserts it and reads the `screens.yml` run. Reason: `measure.yml` runs only on `workflow_dispatch`, so capture there missed the Goal's "on every change"; the multi-OS size jobs stay in `measure.yml` and do not run on every PR. Deviation: the spec (docs/plan/specs/2026-11-21-wisp-0-6-0.md:236) names `measure.yml`; this task supersedes that line and the spec is not edited.
+- 2026-12-02, follow-up to entry 4: `screens-run` finds the run by branch, head commit and workflow name `Screens` instead of `--workflow screens.yml`. Reason: `gh run list --workflow screens.yml` returns 404 until the file is on the default branch, so the check could never pass before merge.
