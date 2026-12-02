@@ -2,11 +2,13 @@
 
 Wisp is a portable, lightweight HTTP client for developers working locally, in the spirit of Postman, Bruno and Insomnia. It ships as one self-contained binary per platform, with no installer, and it keeps its collections as TOML files in an ordinary folder, so they diff and review well in git. You open a collection folder, pick an environment, send a request and read the response. Its reason to exist is staying small and light on memory. The interface is built with GPUI, the framework behind the Zed editor.
 
-This is version 0.5.0. It adds a compare view for two runs of a request with a per-collection ignore list, GraphQL request bodies, translation of simple Postman checks to `[[assert]]`, and trust for private certificate authorities in both the app and `wisp-cli run`. It also carries the 0.4.0 changes, since 0.4.0 was never published: `wisp-cli run` and `wisp-cli snapshot`, one shared `wisp-service` crate for sending, and a long list of hardening fixes. Release notes are in `docs/plan/release-notes-0.5.0.md`.
+This is version 0.6.0, a lean-up and polish release. The window has a new look, with a shared spacing and radius scale and light and dark themes. Response and request bodies show one line per row with line numbers, long lines wrap, and JSON, XML and HTML are colour-highlighted. The URL bar shows the resolved URL that Send will use, with secrets masked, and each `{{token}}` explains itself on hover or focus. One Variables view replaces the secrets panel and the per-request Vars tab. A full menu bar (in the window on Windows and Linux), Copy as curl and a first-run screen give every command a visible home. It also carries the 0.5.0 changes: the compare view, GraphQL bodies, translation of simple Postman checks and trust for private certificate authorities.
+
+![Wisp 0.6.0 main window in the dark theme: menu bar, collection sidebar, URL bar with the resolved URL under it, and the request tabs](docs/images/main-window-dark.png)
 
 Besides sending requests and keeping collections as TOML files, it also can:
 
-- **Import** existing work: a curl command, a Postman v2.1 collection, or an OpenAPI 3 document in JSON or YAML. OpenAPI servers become environments. Anything it cannot convert, such as Postman scripts, is listed in a warnings report instead of being dropped silently.
+- **Import** existing work: a curl command, a Postman v2.1 collection, or an OpenAPI 3 document in JSON or YAML. OpenAPI servers become environments. Anything it cannot convert, such as a Postman script that is not a simple `pm.test` check, is listed in a warnings report instead of being dropped silently.
 - **Authenticate** with Basic, Bearer and API key as before, and now with Digest, AWS Signature V4 and OAuth2 (client credentials, and authorization code with PKCE through your system browser).
 - **Show where time went**: the response panel reports DNS and connect+TLS time alongside the first-byte and total times. A reused connection has no connect time to report.
 - **Keep history**: each send is recorded in a per-user history panel with its response. Reopen an entry read-only, or Resend it. Credentials are not stored, and a resend uses your current environment. Clear history empties it. History keeps 500 entries per collection and cuts stored bodies at 1 MiB.
@@ -16,11 +18,17 @@ Besides sending requests and keeping collections as TOML files, it also can:
 - **Send GraphQL**: a request body can be a GraphQL query plus variables, saved as `[body] type = "graphql"`. There is no introspection or schema explorer. A 0.4.0 build reports such a file as invalid.
 - **Import Postman checks**: a Postman request-level test script made wholly of `pm.test` units in a closed, simple form is translated to `[[assert]]` entries. Any other script is left untranslated and listed in the warnings report; there is still no scripting.
 - **Trust a private certificate authority** for HTTPS, in the app and in `wisp-cli run`; see "TLS and private certificate authorities" below.
+- **Edit variables in one place.** The Variables view (menu Environment, "Variables…") lists every variable the open request uses, with the value that will be sent and where it comes from, and edits request, folder, environment and collection values. The closest value wins: request › folder › environment › collection. Inside an environment, a secret wins over a plain variable of the same name. A secret shows masked, and is never written to collection files or history.
+- **See the URL Send will use.** The line under the URL bar is the resolved URL, with secrets masked and a copy button; "Copy as curl" (Request menu) copies the request as a curl command with secrets masked, and "Copy as curl with secrets…" asks first and then copies the real values.
 - **Keep secrets in the OS keychain**, if you choose, per environment. Secrets files remain the default. Where no keychain is available (portable mode, or Linux without a Secret Service), Wisp falls back to the secrets file and says so.
+
+![The Variables view in the light theme: each variable with its source chip, a masked secret and the rule line](docs/images/variables-light.png)
+
+![The URL bar in the light theme: an undefined token underlined in red, and a secret masked in the resolved URL](docs/images/url-states-light.png)
 
 It also includes the fixes meant for a 0.1.1 that was never released: Wisp asks before discarding unsaved changes on quit, secrets are kept out of debug output, streamed bodies are resent on 307/308 redirects, Windows-unsafe file names are rejected, the Linux window and launcher have an icon, and the interface fits narrow windows. Redirect handling, history redaction, importers and the reading of collection files were also hardened against leaking credentials or following symlinks out of a collection.
 
-Still missing: scripting, global variables, and a TCP/TLS split in the timings. Postman scripts are not translated. OAuth2 access tokens are never saved to disk; refresh tokens are saved only for keychain-backed environments. The Windows executable is not signed, and there is no Intel Mac build.
+Still missing: scripting, global variables, and a TCP/TLS split in the timings. Postman scripts outside the simple `pm.test` form are not translated. OAuth2 access tokens are never saved to disk; refresh tokens are saved only for keychain-backed environments. The Windows executable is not signed, and there is no Intel Mac build.
 
 ## Install
 
