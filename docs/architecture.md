@@ -284,6 +284,59 @@ macOS path differs in case (`WORK` against `work`), or when the nesting rule
 refuses the common dir (for example bound collections `~/work` and
 `~/work/repo`, with a worktree of `~/work/repo` elsewhere).
 
+## The 0.6.0 interface
+
+**Variables view.** One view (`crates/app/src/ui/variables/`) lists the
+variables a request uses and edits them at four scopes. Its data comes from
+`wisp_core::resolve::list_vars(&Request, &Scope) -> VarListing` in
+`crates/core/src/resolve/listing.rs`. It is pure and read-only, and it takes
+precedence from the same `lookup` and `lookup_all` that `resolve` uses, so the
+listing cannot disagree with what Send resolves. Each row has the winning value,
+the values it shadows and where the name is used. The order is request, then
+folders (innermost first), then environment (secrets, then plain variables),
+then collection defaults, and the view's rule line says so: "The closest value
+wins: request › folder › environment › collection". A secret row is masked, and
+a secret is never written to collection files or history. There is no
+file-format change.
+
+**Design tokens.** `ui::style` (`crates/app/src/ui/style.rs`) holds the spacing
+scale (`SPACE_1` to `SPACE_6`, 4 to 32 px), the radius scale (`RADIUS_1` to
+`RADIUS_4`, 4 to 10 px, and `RADIUS_PILL`), button heights, the focus ring width
+and the button constructors. Views take colours from the theme or from these
+accessors, never from hex values. Colours that `ThemeConfig` has no key for
+(request method, scope chip, filled-in text, unsaved dot) live in the `"wisp"`
+object of each theme in `crates/app/src/theme.json` and are read through
+`crate::theme`. Tests check contrast and distinctness of every token in both
+themes.
+
+**Highlighter interface.** `pretty::syntax` (`crates/app/src/pretty/syntax.rs`)
+defines the `Language` trait: `spans(&self, text: &str)` returns sorted,
+non-overlapping spans of a `TokenKind` on UTF-8 boundaries, and it never
+panics. There are tokenizers for JSON, XML and HTML. It is internal to the app
+crate and takes text only; it is not a plugin API and loads no grammars. Colour
+is bounded: a response body is coloured only within the 4 MiB display cap
+(`RAW_DISPLAY_CAP`) and the `pretty_limit` setting, and an editor stops
+colouring past 256 KiB (`EDITOR_HIGHLIGHT_LIMIT` in `pretty/editor.rs`).
+
+**Menu model.** `crates/app/src/menu.rs` holds the menu bar as data:
+`model()` returns the menus, each item with a label, an action (a palette
+`CommandId` or an edit or quit action) and an enabled rule. `build` turns the
+same model into GPUI menus, for the macOS menu bar and for the in-window menu
+bar on Windows and Linux. Shortcut hints are not stored in the model; GPUI reads
+them from the key bindings in `actions::bind_keys`. A test keeps the model and
+the command palette in step.
+
+**Copy as curl.** `wisp_core::curl::to_curl(&PreparedRequest, secrets, reveal)`
+renders the prepared request that Send uses as one POSIX-shell command.
+Without `reveal`, every environment secret value becomes `<secret>`, in its
+plain, percent-encoded, form-encoded and JSON-escaped forms, wherever it
+appears (URL, header names and values, body, multipart parts). Credential-bearing
+fields become `<redacted>`: URL userinfo, credential-named query values,
+credential and `Authorization`, `Proxy-Authorization` and `Cookie` headers,
+and Digest, AWS signing and session-token credentials. A binary body is
+omitted with a comment. "Copy as curl" masks; "Copy as curl with secrets…" asks
+for confirmation first and then passes `reveal = true`.
+
 ## Boundaries that must not be crossed
 
 - Only `crates/app` may depend on GPUI or `gpui-component`. `core`, `storage`,
