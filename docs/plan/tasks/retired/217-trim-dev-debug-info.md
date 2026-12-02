@@ -52,3 +52,7 @@ debug = 0
 - Any change to `[profile.release*]`, `strip`, `lto`, `opt-level` or `panic`.
 - `Cargo.lock`, CI workflows, `.cargo/config.toml`, split-debuginfo settings.
 - Cleaning existing `target/` directories or measuring the saving.
+
+## Outcome
+
+Merged at 4d3afc9d8ec9. `Cargo.toml` gained `[profile.dev] debug = "line-tables-only"` and `[profile.dev.package."*"] debug = 0`; only `Cargo.toml` changed and no `[profile.release*]` line did. After a full `cargo test --workspace` the task worktree's `target/` was 2.5 GB.
