@@ -45,3 +45,7 @@ after-action report stay with the user (D-I).
 
 ## Out of scope
 - The version bump, tag, publishing, deleting the draft and the AAR (user's); Windows and Linux hand tests (D-I); the landing-site refresh (Feature 8, user's or with their go-ahead); any size cut.
+
+## Outcome
+
+Merged at f2dc51d5bb68. Measure run 46941970399 (main 3469c6c) recorded the 0.6.0 sizes in `scripts/measure/results/v0.6.0-wave-3-size.json`: Windows GUI 16,416,768 B (+592,896 B over 0.5.0), Windows CLI 4,346,880 B (unchanged). Release dry run 46970612065 on main 5bf91aa (`draft_release=true`) was green, each archive lists `wisp-cli` and `SHA256SUMS` lists three `Wisp-*` files. The draft `dryrun-46970612065` is left for the user to delete. The macOS hand-test checklist and the release notes are in the PR body.

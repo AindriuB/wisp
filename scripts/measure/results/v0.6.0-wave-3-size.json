@@ -1,0 +1,99 @@
+{
+  "run": "https://github.com/AindriuB/wisp/actions/runs/46941970399",
+  "run_id": 46941970399,
+  "built_commit": "3469c6ce0324caa7858ce641d85db742cde6c4ea",
+  "conclusion": "success on every target",
+  "note": "measure.yml dispatched on main 3469c6c (0.6.0 head, all 0.6.0 tasks merged). GUI built alone and with the CLI are identical on every target. Size is a tracked goal, not a gate, in 0.6.0.",
+  "wave_3_head_run": {
+    "run": "https://github.com/AindriuB/wisp/actions/runs/46941977021",
+    "run_id": 46941977021,
+    "built_commit": "4fc63341cd7b5beacd0f22339eff0f399fee074e",
+    "conclusion": "success on every target",
+    "note": "Dispatched on record/0-6-0-209-merged, which is 209's merge commit 12ea667 plus docs-only changes (code identical); workflow_dispatch needs a branch ref. Built the same on every target (GUI alone equals GUI with CLI).",
+    "targets": {
+      "aarch64-apple-darwin": {
+        "gui_bytes": 12481664,
+        "cli_bytes": 3667424,
+        "gui_delta_vs_0_5_0_bytes": 414592,
+        "gui_delta_vs_wave_1_bytes": 398048,
+        "gui_delta_vs_wave_2_bytes": 83424,
+        "cli_delta_vs_0_5_0_bytes": 0,
+        "cli_delta_vs_wave_1_bytes": 0,
+        "cli_delta_vs_wave_2_bytes": 0,
+        "cli_limit_bytes": 7340032,
+        "cli_headroom_bytes": 3672608
+      },
+      "x86_64-pc-windows-msvc": {
+        "gui_bytes": 16327168,
+        "cli_bytes": 4346880,
+        "gui_delta_vs_0_5_0_bytes": 503296,
+        "gui_delta_vs_wave_1_bytes": 489984,
+        "gui_delta_vs_wave_2_bytes": 115200,
+        "cli_delta_vs_0_5_0_bytes": 0,
+        "cli_delta_vs_wave_1_bytes": 0,
+        "cli_delta_vs_wave_2_bytes": 0,
+        "cli_limit_bytes": 7340032,
+        "cli_headroom_bytes": 2993152
+      },
+      "x86_64-unknown-linux-gnu": {
+        "gui_bytes": 27069000,
+        "cli_bytes": 6483064,
+        "gui_delta_vs_0_5_0_bytes": 545408,
+        "gui_delta_vs_wave_1_bytes": 526464,
+        "gui_delta_vs_wave_2_bytes": 138624,
+        "cli_delta_vs_0_5_0_bytes": 0,
+        "cli_delta_vs_wave_1_bytes": 0,
+        "cli_delta_vs_wave_2_bytes": 0,
+        "cli_limit_bytes": 7340032,
+        "cli_headroom_bytes": 856968
+      }
+    }
+  },
+  "baseline": {
+    "v0_5_0": "v0.5.0-wave-3-size.json (run 44929534630, commit 58d75d8)",
+    "v0_6_0_wave_1": "v0.6.0-wave-1-size.json (run 46531339226, commit 91975e1)",
+    "v0_6_0_wave_2": "v0.6.0-wave-2-size.json (run 46743870383, commit 8af9246)"
+  },
+  "task_flag_threshold_bytes": 250000,
+  "flagged_tasks": [],
+  "growth_attribution": "No measure run exists between individual merges, so growth is per interval, not per task. Windows GUI: wave 2 to wave-3 head (209 merged) +115,200 B; wave-3 head to 0.6.0 head (210, 211, 212, 213 merged) +89,600 B; wave 2 to 0.6.0 head +204,800 B. No interval exceeds 250,000 B, so no single task in waves 3 and 4 can. The wave-2 interval (+374,784 B over wave 1, five tasks) was already over and is still unattributed; HISTORY should justify it as combined wave-2 growth.",
+  "cli_limit_bytes": 7340032,
+  "targets": {
+    "aarch64-apple-darwin": {
+      "gui_bytes": 12564656,
+      "cli_bytes": 3667424,
+      "gui_delta_vs_0_5_0_bytes": 497584,
+      "gui_delta_vs_wave_1_bytes": 481040,
+      "gui_delta_vs_wave_2_bytes": 166416,
+      "cli_delta_vs_0_5_0_bytes": 0,
+      "cli_delta_vs_wave_1_bytes": 0,
+      "cli_delta_vs_wave_2_bytes": 0,
+      "cli_limit_bytes": 7340032,
+      "cli_headroom_bytes": 3672608
+    },
+    "x86_64-pc-windows-msvc": {
+      "gui_bytes": 16416768,
+      "cli_bytes": 4346880,
+      "gui_delta_vs_0_5_0_bytes": 592896,
+      "gui_delta_vs_wave_1_bytes": 579584,
+      "gui_delta_vs_wave_2_bytes": 204800,
+      "cli_delta_vs_0_5_0_bytes": 0,
+      "cli_delta_vs_wave_1_bytes": 0,
+      "cli_delta_vs_wave_2_bytes": 0,
+      "cli_limit_bytes": 7340032,
+      "cli_headroom_bytes": 2993152
+    },
+    "x86_64-unknown-linux-gnu": {
+      "gui_bytes": 27167304,
+      "cli_bytes": 6483064,
+      "gui_delta_vs_0_5_0_bytes": 643712,
+      "gui_delta_vs_wave_1_bytes": 624768,
+      "gui_delta_vs_wave_2_bytes": 236928,
+      "cli_delta_vs_0_5_0_bytes": 0,
+      "cli_delta_vs_wave_1_bytes": 0,
+      "cli_delta_vs_wave_2_bytes": 0,
+      "cli_limit_bytes": 7340032,
+      "cli_headroom_bytes": 856968
+    }
+  }
+}
