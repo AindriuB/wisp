@@ -116,16 +116,6 @@ jobs:
           RENDERER: ${{ matrix.renderer }}
           SCREENSHOT: measure-${{ matrix.target }}.png
         run: xvfb-run -a -s "-screen 0 1280x800x24" scripts/measure/measure.sh target/${{ matrix.target }}/release/${{ matrix.binary }} measure-${{ matrix.target }}.json
-      - name: Capture design-board screenshots (Linux)
-        if: runner.os == 'Linux'
-        run: xvfb-run -a -s "-screen 0 1280x800x24" scripts/screens/capture.sh target/${{ matrix.target }}/release/${{ matrix.binary }} screens
-      - name: Upload screenshots (Linux)
-        if: runner.os == 'Linux' && always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: screens-${{ github.sha }}
-          path: screens/*.png
-          if-no-files-found: warn
       - name: List runtime packages (Linux)
         if: runner.os == 'Linux'
         run: |
