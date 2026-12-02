@@ -1,0 +1,6 @@
+# Screenshot fixture: fake values only.
+format = 1
+
+[vars]
+baseUrl = "https://api.example.com"
+pageSize = "20"
