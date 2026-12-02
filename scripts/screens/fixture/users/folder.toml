@@ -1,0 +1,4 @@
+order = ["list-users.toml", "get-user.toml"]
+
+[vars]
+role = "admin"

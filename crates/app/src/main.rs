@@ -37,6 +37,69 @@ pub fn trace(stage: &str) {
     }
 }
 
+/// A design-board scene the CI screenshot driver asks for with `WISP_SCENE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scene {
+    Main,
+    Variables,
+    UrlStates,
+    Menus,
+    Buttons,
+}
+
+const SCENE_NAMES: &str = "main, variables, url-states, menus, buttons";
+
+impl Scene {
+    fn parse(name: &str) -> Option<Scene> {
+        Some(match name {
+            "main" => Scene::Main,
+            "variables" => Scene::Variables,
+            "url-states" => Scene::UrlStates,
+            "menus" => Scene::Menus,
+            "buttons" => Scene::Buttons,
+            _ => return None,
+        })
+    }
+
+    /// The fixture request the scene opens, relative to the fixture collection.
+    fn request(self) -> &'static str {
+        match self {
+            Scene::UrlStates => "users/get-user.toml",
+            _ => "users/list-users.toml",
+        }
+    }
+
+    /// Existing actions dispatched once the window is up, after the first environment is chosen.
+    fn actions(self) -> Vec<Box<dyn gpui::Action>> {
+        match self {
+            Scene::Main | Scene::UrlStates => Vec::new(),
+            Scene::Variables => vec![Box::new(actions::ShowVariables)],
+            Scene::Menus => vec![Box::new(actions::OpenPalette)],
+            Scene::Buttons => vec![Box::new(actions::ToggleLayout)],
+        }
+    }
+}
+
+/// Read the screen hook. `Ok(None)` when `WISP_SCENE` is unset (the hook is inert). A scene
+/// needs an absolute `WISP_DATA_DIR`, so it never reads or writes the user's own settings.
+fn parse_scene(
+    scene: Option<&str>,
+    data_dir: Option<&std::path::Path>,
+) -> Result<Option<Scene>, String> {
+    let Some(name) = scene else {
+        return Ok(None);
+    };
+    let Some(parsed) = Scene::parse(name) else {
+        return Err(format!(
+            "unknown WISP_SCENE {name:?}; expected one of: {SCENE_NAMES}"
+        ));
+    };
+    if !data_dir.is_some_and(std::path::Path::is_absolute) {
+        return Err("WISP_SCENE needs WISP_DATA_DIR set to an absolute temporary directory".into());
+    }
+    Ok(Some(parsed))
+}
+
 /// Smallest window the layout is designed for (logical px).
 const MIN_WINDOW_WIDTH: f32 = 720.;
 const MIN_WINDOW_HEIGHT: f32 = 480.;
@@ -154,8 +217,20 @@ fn install_menus(cx: &mut gpui::App) {
 
 fn main() {
     trace("app run start");
+    let scene = {
+        let name = std::env::var_os("WISP_SCENE").map(|v| v.to_string_lossy().into_owned());
+        let dir =
+            std::env::var_os(wisp_storage::data_dir::OVERRIDE_ENV).map(std::path::PathBuf::from);
+        match parse_scene(name.as_deref(), dir.as_deref()) {
+            Ok(s) => s,
+            Err(msg) => {
+                eprintln!("wisp: {msg}");
+                std::process::exit(2);
+            }
+        }
+    };
     let app = gpui_platform::application().with_assets(assets::Icons);
-    app.run(|cx| {
+    app.run(move |cx| {
         gpui_component::init(cx);
         actions::bind_keys(cx);
         #[cfg(target_os = "macos")]
@@ -188,6 +263,11 @@ fn main() {
         let stores: vault::SharedStores =
             std::sync::Arc::new(vault::AppStores::open(vault::portable_marker()));
         let workspace = cx.new(|cx| Workspace::new(loaded, settings_path, open, stores, cx));
+        if let Some(scene) = scene {
+            workspace.update(cx, |w, cx| {
+                w.open_request(std::path::Path::new(scene.request()), cx);
+            });
+        }
         let ws_for_window = workspace.clone();
         let opened = cx.open_window(window_options(), |window, cx| {
             let workspace = ws_for_window;
@@ -222,6 +302,23 @@ fn main() {
             std::process::exit(1);
         }
         cx.activate(true);
+        if let (Some(scene), Ok(handle)) = (scene, &opened) {
+            let handle = *handle;
+            cx.spawn(async move |cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(1000))
+                    .await;
+                cx.update(|cx| {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        let first_env: Box<dyn gpui::Action> = Box::new(actions::SelectEnv1);
+                        for action in std::iter::once(first_env).chain(scene.actions()) {
+                            window.dispatch_action(action, cx);
+                        }
+                    });
+                });
+            })
+            .detach();
+        }
         if let Some(ms) = std::env::var("WISP_CLOSE_WINDOW_AFTER_MS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
@@ -240,6 +337,40 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screen_hook_unset_is_inert() {
+        assert_eq!(parse_scene(None, None), Ok(None));
+        let dir = std::env::temp_dir();
+        assert_eq!(parse_scene(None, Some(&dir)), Ok(None));
+    }
+
+    #[test]
+    fn screen_hook_each_scene_name_parses() {
+        let dir = std::env::temp_dir();
+        for (name, want) in [
+            ("main", Scene::Main),
+            ("variables", Scene::Variables),
+            ("url-states", Scene::UrlStates),
+            ("menus", Scene::Menus),
+            ("buttons", Scene::Buttons),
+        ] {
+            assert_eq!(parse_scene(Some(name), Some(&dir)), Ok(Some(want)));
+        }
+    }
+
+    #[test]
+    fn screen_hook_unknown_name_is_refused_with_a_message() {
+        let dir = std::env::temp_dir();
+        let err = parse_scene(Some("nope"), Some(&dir)).unwrap_err();
+        assert!(err.contains("nope") && err.contains("url-states"), "{err}");
+    }
+
+    #[test]
+    fn screen_hook_refuses_without_a_temporary_data_dir() {
+        assert!(parse_scene(Some("main"), None).is_err());
+        assert!(parse_scene(Some("main"), Some(std::path::Path::new("rel"))).is_err());
+    }
 
     #[test]
     fn quit_step_no_dirty_quits() {
