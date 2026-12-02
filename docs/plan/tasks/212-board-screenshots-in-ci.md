@@ -7,8 +7,8 @@
 - crates/app/src/main.rs (the screen hook only)
 - crates/app/src/workspace.rs (insertions only, reached only through the screen hook)
 - scripts/screens/** (new: driver script and fixture collection)
-- .github/workflows/measure.yml (the Linux screenshot steps only)
-- .github/workflows/screens.yml (new, only if 201 chose a separate job)
+- .github/workflows/measure.yml (only to remove this branch's capture steps; it must end unchanged from main)
+- .github/workflows/screens.yml (new)
 
 ## Goal
 Q8: the macOS hand test stays the release check, and CI adds a screenshot of each
@@ -25,18 +25,18 @@ states, 4 buttons, toolbar and menus.
 ## Acceptance
 - [ ] AC1 A `WISP_SCENE=<scene>` hook (`main`, `variables`, `url-states`, `menus`, `buttons`) opens the fixture collection from `scripts/screens/fixture/`, puts the window in that scene's state by dispatching existing actions, and stays inert when the variable is unset. It reads no user settings: it runs against a temporary settings and data directory. Tests named `screen_hook_*` cover: unset is inert; each scene name parses; an unknown name is refused with a message.
 - [ ] AC2 The fixture collection has requests with request, folder, environment and collection variables, one missing variable and one file-store secret whose value is the canary `wisp-screens-not-a-secret`; no real credential is in it.
-- [ ] AC3 The CI Linux leg captures 10 PNGs (5 scenes × light and dark) at 1280×800 and uploads them as one artifact named `screens-<sha>`. A capture that fails or produces an empty file fails the step with the scene's name.
+- [ ] AC3 A new workflow `.github/workflows/screens.yml`, triggered on `pull_request` (paths filter: `crates/app/**`, `scripts/screens/**`, `.github/workflows/screens.yml`) and on `workflow_dispatch`, runs a Linux Xvfb job that captures 10 PNGs (5 scenes × light and dark) at 1280×800 and uploads them as one artifact named `screens-<sha>`. A capture that fails or produces an empty file fails the step with the scene's name. `.github/workflows/measure.yml` is unchanged from main.
 - [ ] AC4 In the `variables` and `url-states` shots the canary is masked (checked by the reviewer on the artifact).
 - [ ] AC5 The added job time is stated in the PR from a green run.
 - [ ] AC6 No file outside Owns changes; no new dependency; fmt, clippy, shellcheck on the new scripts and the workspace suite pass.
 
 ## Checks
 - `screens-run` command — AC3
-  run: `gh run list --workflow measure.yml --branch "$(git branch --show-current)" --limit 1 --json conclusion -q '.[0].conclusion' | grep -x success`
+  run: `git diff --exit-code main...HEAD -- .github/workflows/measure.yml && gh run list --workflow screens.yml --branch "$(git branch --show-current)" --limit 1 --json conclusion -q '.[0].conclusion' | grep -x success`
 - `hook-inert` command — AC1
   run: `cargo test -p wisp-app --locked screen_hook 2>&1 | tee /dev/stderr | grep -E 'test result: ok\. ([3-9]|[1-9][0-9]+) passed; 0 failed; 0 ignored'`
 - `scope` command — AC6
-  run: `test "$(git diff --name-only main...HEAD | grep -v -e '^crates/app/src/main\.rs$' -e '^crates/app/src/workspace\.rs$' -e '^scripts/screens/' -e '^\.github/workflows/measure\.yml$' -e '^\.github/workflows/screens\.yml$' -e '^docs/plan/tasks/212-' | wc -l | tr -d ' ')" = 0`
+  run: `test "$(git diff --name-only main...HEAD | grep -v -e '^crates/app/src/main\.rs$' -e '^crates/app/src/workspace\.rs$' -e '^scripts/screens/' -e '^\.github/workflows/screens\.yml$' -e '^docs/plan/tasks/212-' | wc -l | tr -d ' ')" = 0`
 - `lint` command — AC6
   run: `shellcheck scripts/screens/*.sh && cargo test --workspace --locked && cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings`
 - `shots-read` read — AC2, AC4, AC5
@@ -51,3 +51,5 @@ states, 4 buttons, toolbar and menus.
   1. Depends: 201 removed, leaving 211. Reason: 201 was a research spike; it is retired with its outcome on main, and rig will never mark it merged.
   2. AC1, AC3, `shots-read` (171-1): `WISP_SCREEN` renamed `WISP_SCENE`; 5 scenes (main, variables, url-states, menus, buttons) captured as 10 PNGs in light and dark. Reason: align with the spec's spike outcome.
   3. `hook-inert` (171-3): the regex lower bound `[2-9]` becomes `[3-9]`. Reason: AC1 names at least three `screen_hook_*` tests, so a gate of 2 let one be missing.
+- 2026-12-02, settling review finding f-g75z (user decision):
+  4. Owns, AC3, `screens-run`, `scope`: the capture moves from `measure.yml` to a new `.github/workflows/screens.yml` triggered on `pull_request` (paths: `crates/app/**`, `scripts/screens/**`, the workflow itself) and `workflow_dispatch`; `measure.yml` must end unchanged from main, so `scope` no longer allows it and `screens-run` asserts it and reads the `screens.yml` run. Reason: `measure.yml` runs only on `workflow_dispatch`, so capture there missed the Goal's "on every change"; the multi-OS size jobs stay in `measure.yml` and do not run on every PR. Deviation: the spec (docs/plan/specs/2026-11-21-wisp-0-6-0.md:236) names `measure.yml`; this task supersedes that line and the spec is not edited.
